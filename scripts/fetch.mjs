@@ -1,0 +1,933 @@
+#!/usr/bin/env node
+/**
+ * scripts/fetch.mjs — script de ingesta de Cheeking.
+ *
+ * Consulta arXiv, OpenAlex, bioRxiv, Europe PMC y RSS de noticias para un mes
+ * dado, normaliza todo al modelo Item, deduplica, mapea categorías nativas a
+ * las 9 categorías fijas del proyecto, calcula un score de relevancia y
+ * escribe:
+ *   - src/data/items/YYYY-MM.json (Item[] completos del mes)
+ *   - src/data/index.json (índice ligero, sin resumen/autores, de los
+ *     últimos 18 meses)
+ *
+ * Uso:
+ *   node scripts/fetch.mjs [YYYY-MM]
+ *   npm run ingest -- 2026-07
+ *
+ * Tolerante a fallos: si una fuente falla, se registra el error y se
+ * continúa con las demás. Nunca debe romper el build.
+ */
+
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+const ITEMS_DIR = path.join(ROOT, 'src', 'data', 'items');
+const INDEX_PATH = path.join(ROOT, 'src', 'data', 'index.json');
+
+const CATEGORIES = [
+  'informatica',
+  'matematicas',
+  'fisica',
+  'biologia',
+  'quimica',
+  'astronomia',
+  'ciencia-datos',
+  'neurociencia',
+  'ciencias-tierra',
+];
+
+const MAX_PER_CATEGORY = 150;
+const MONTHS_TO_KEEP = 18;
+const RESUMEN_MAX_CHARS = 1200;
+const OPENALEX_MAILTO = process.env.OPENALEX_MAILTO || 'cgarciaarenal@gmail.com';
+// Tipos de OpenAlex que cuentan como "artículo" real; excluye software, datasets,
+// paratext (portadas/índices de revista), grants, peer-reviews, etc.
+const OPENALEX_ARTICLE_TYPES = new Set(['article', 'review']);
+const USER_AGENT = 'CheekingBot/1.0 (+https://github.com/cgarciaarenal/cheeking; mailto:' + OPENALEX_MAILTO + ')';
+
+// ---------------------------------------------------------------------------
+// Utilidades de fecha
+// ---------------------------------------------------------------------------
+
+function parseMonthArg(arg) {
+  const now = new Date();
+  if (!arg) {
+    return { year: now.getUTCFullYear(), month: now.getUTCMonth() + 1 };
+  }
+  const m = /^(\d{4})-(\d{2})$/.exec(arg.trim());
+  if (!m) {
+    throw new Error(`Argumento de mes inválido: "${arg}". Formato esperado YYYY-MM.`);
+  }
+  return { year: Number(m[1]), month: Number(m[2]) };
+}
+
+function monthKey(year, month) {
+  return `${year}-${String(month).padStart(2, '0')}`;
+}
+
+function lastDayOfMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function daysBetween(a, b) {
+  return Math.abs(a.getTime() - b.getTime()) / 86_400_000;
+}
+
+function monthsAgo(year, month, n) {
+  const d = new Date(Date.UTC(year, month - 1, 1));
+  d.setUTCMonth(d.getUTCMonth() - n);
+  return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1 };
+}
+
+// ---------------------------------------------------------------------------
+// Texto: HTML entities, strip tags, normalización para dedupe
+// ---------------------------------------------------------------------------
+
+const NAMED_ENTITIES = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  hellip: '…', mdash: '—', ndash: '–', rsquo: '’', lsquo: '‘',
+  rdquo: '”', ldquo: '“', copy: '©', reg: '®', trade: '™',
+};
+
+function decodeEntities(str) {
+  if (!str) return '';
+  return str
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&([a-zA-Z]+);/g, (m, name) => (name in NAMED_ENTITIES ? NAMED_ENTITIES[name] : m));
+}
+
+function stripHtml(str) {
+  if (!str) return '';
+  return decodeEntities(str.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function truncate(str, max = RESUMEN_MAX_CHARS) {
+  if (!str) return '';
+  if (str.length <= max) return str;
+  const cut = str.slice(0, max - 1);
+  const lastSpace = cut.lastIndexOf(' ');
+  return `${cut.slice(0, lastSpace > 0 ? lastSpace : max - 1)}…`;
+}
+
+function stripDiacritics(str) {
+  return str.normalize('NFD').replace(/[̀-ͯ]/g, '');
+}
+
+function normalizeTitleKey(title) {
+  return stripDiacritics(title.toLowerCase())
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+function normalizeDoi(doi) {
+  if (!doi) return null;
+  return doi.trim().toLowerCase().replace(/^https?:\/\/(dx\.)?doi\.org\//, '').replace(/\/$/, '');
+}
+
+function slugId(fuente, key) {
+  return `${fuente}:${stripDiacritics(key.toLowerCase()).replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 120)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Categorización por palabras clave (fallback para fuentes sin taxonomía
+// propia, p. ej. RSS de noticias)
+// ---------------------------------------------------------------------------
+
+const CATEGORY_KEYWORDS = {
+  informatica: ['algorithm', 'software', 'artificial intelligence', ' ai ', 'computer', 'programming', 'source code', 'cybersecurity', 'robot', 'processor', 'quantum computing', 'internet', 'encryption'],
+  matematicas: ['theorem', 'proof of', 'equation', 'mathematic', 'geometry', 'algebra', 'topology', 'number theory', 'conjecture', 'prime number'],
+  fisica: ['quantum', 'particle physics', 'photon', 'electron', 'magnetic field', 'relativity', 'gravity', 'black hole', 'superconduct', 'physicist', 'thermodynamic'],
+  biologia: ['gene ', 'genome', 'protein', 'cell biology', ' dna', ' rna', 'species', 'evolution', 'organism', 'microbe', 'bacteria', 'virus', 'ecosystem', 'biology', 'wildlife', 'plant', 'animal'],
+  quimica: ['molecule', 'chemical', 'compound', 'chemical reaction', 'catalyst', 'polymer', 'chemistry', 'enzyme', 'chemist'],
+  astronomia: ['galaxy', ' star ', 'planet', 'telescope', 'astronom', 'cosmic', 'universe', 'exoplanet', 'nebula', 'asteroid', 'comet', 'nasa', 'space mission', 'black hole', 'solar system'],
+  'ciencia-datos': ['machine learning', 'data science', 'neural network', 'deep learning', 'dataset', 'statistical model', 'big data', 'large language model'],
+  neurociencia: ['brain', 'neuron', 'neuroscience', 'cognitive', 'neural circuit', 'synap', 'neuroscientist', 'memory formation'],
+  'ciencias-tierra': ['climate', 'earthquake', 'volcano', 'ocean', 'geolog', 'atmospher', 'glacier', 'tectonic', 'weather', 'soil', 'seismic'],
+};
+
+function categorizeByKeywords(text) {
+  const t = ` ${text.toLowerCase()} `;
+  const found = new Set();
+  for (const [cat, keywords] of Object.entries(CATEGORY_KEYWORDS)) {
+    if (keywords.some((k) => t.includes(k))) found.add(cat);
+  }
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// Mapeo de categorías nativas por fuente
+// ---------------------------------------------------------------------------
+
+// arXiv: prefijos de categoría -> una o más de nuestras 9 categorías.
+const ARXIV_CATEGORY_MAP = [
+  [/^physics\.chem-ph/, ['quimica']],
+  [/^physics\.geo-ph/, ['ciencias-tierra']],
+  [/^physics\.ao-ph/, ['ciencias-tierra']],
+  [/^physics\.bio-ph/, ['biologia']],
+  [/^physics\.data-an/, ['ciencia-datos']],
+  [/^physics\./, ['fisica']],
+  [/^cond-mat\./, ['fisica']],
+  [/^hep-(th|ph|lat|ex)/, ['fisica']],
+  [/^gr-qc/, ['fisica']],
+  [/^quant-ph/, ['fisica']],
+  [/^nucl-(th|ex)/, ['fisica']],
+  [/^math-ph/, ['fisica', 'matematicas']],
+  [/^astro-ph\./, ['astronomia']],
+  [/^math\./, ['matematicas']],
+  [/^q-bio\.NC/, ['neurociencia']],
+  [/^q-bio\./, ['biologia']],
+  [/^q-fin\./, ['ciencia-datos']],
+  [/^stat\./, ['ciencia-datos']],
+  [/^cs\.(LG|AI|CL|NE|IR)/, ['informatica', 'ciencia-datos']],
+  [/^cs\./, ['informatica']],
+  [/^eess\./, ['informatica']],
+];
+
+function mapArxivCategories(codes) {
+  const result = new Set();
+  for (const code of codes) {
+    for (const [re, cats] of ARXIV_CATEGORY_MAP) {
+      if (re.test(code)) cats.forEach((c) => result.add(c));
+    }
+  }
+  return result;
+}
+
+// Grupos de consulta arXiv por cada una de nuestras categorías.
+const ARXIV_QUERY_GROUPS = {
+  informatica: ['cat:cs.*', 'cat:eess.*'],
+  matematicas: ['cat:math.*'],
+  fisica: ['cat:physics.*', 'cat:cond-mat.*', 'cat:hep-th', 'cat:hep-ph', 'cat:hep-lat', 'cat:hep-ex', 'cat:gr-qc', 'cat:quant-ph', 'cat:nucl-th', 'cat:nucl-ex', 'cat:math-ph'],
+  biologia: ['cat:q-bio.*'],
+  quimica: ['cat:physics.chem-ph'],
+  astronomia: ['cat:astro-ph.*'],
+  'ciencia-datos': ['cat:stat.*', 'cat:cs.LG', 'cat:cs.AI'],
+  neurociencia: ['cat:q-bio.NC'],
+  'ciencias-tierra': ['cat:physics.geo-ph', 'cat:physics.ao-ph'],
+};
+
+// bioRxiv: categoría propia -> una o más de nuestras 9 categorías.
+const BIORXIV_CATEGORY_MAP = {
+  neuroscience: ['neurociencia'],
+  bioinformatics: ['biologia', 'ciencia-datos'],
+  genomics: ['biologia'],
+  genetics: ['biologia'],
+  microbiology: ['biologia'],
+  immunology: ['biologia'],
+  biochemistry: ['quimica', 'biologia'],
+  biophysics: ['fisica', 'biologia'],
+  ecology: ['biologia'],
+  'evolutionary biology': ['biologia'],
+  'cell biology': ['biologia'],
+  'developmental biology': ['biologia'],
+  'plant biology': ['biologia'],
+  'systems biology': ['biologia', 'ciencia-datos'],
+  'synthetic biology': ['biologia'],
+  'molecular biology': ['biologia'],
+  'pharmacology and toxicology': ['biologia', 'quimica'],
+  'cancer biology': ['biologia'],
+  epidemiology: ['biologia'],
+  zoology: ['biologia'],
+  physiology: ['biologia'],
+  'animal behavior and cognition': ['biologia', 'neurociencia'],
+  'stem cell research': ['biologia'],
+  paleontology: ['biologia', 'ciencias-tierra'],
+  genetics_genomics: ['biologia'],
+};
+
+// Términos de búsqueda para OpenAlex / Europe PMC por cada categoría propia.
+const SEARCH_TERMS = {
+  informatica: 'computer science',
+  matematicas: 'mathematics',
+  fisica: 'physics',
+  biologia: 'biology',
+  quimica: 'chemistry',
+  astronomia: '(astronomy OR astrophysics)',
+  'ciencia-datos': '(data science OR machine learning)',
+  neurociencia: 'neuroscience',
+  'ciencias-tierra': '(geology OR climate science OR earth science)',
+};
+
+// Categorías/etiquetas nativas de RSS de noticias -> nuestras categorías.
+const NEWS_CATEGORY_MAP = {
+  physics: ['fisica'],
+  'quantum physics': ['fisica'],
+  biology: ['biologia'],
+  chemistry: ['quimica'],
+  astronomy: ['astronomia'],
+  'astronomy & astrophysics': ['astronomia'],
+  'space exploration': ['astronomia'],
+  space: ['astronomia'],
+  mathematics: ['matematicas'],
+  'computer sciences': ['informatica'],
+  'computer science': ['informatica'],
+  technology: ['informatica'],
+  neuroscience: ['neurociencia'],
+  'earth sciences': ['ciencias-tierra'],
+  'earth science': ['ciencias-tierra'],
+  environment: ['ciencias-tierra'],
+  ecology: ['biologia'],
+  'paleontology & fossils': ['biologia'],
+  agriculture: ['biologia'],
+  'data science': ['ciencia-datos'],
+};
+
+// ---------------------------------------------------------------------------
+// Prestigio de fuente (0-1) y pesos del score
+// ---------------------------------------------------------------------------
+
+const SOURCE_PRESTIGE = {
+  arXiv: 0.55,
+  OpenAlex: 0.7,
+  bioRxiv: 0.5,
+  'Europe PMC': 0.75,
+  'Quanta Magazine': 0.85,
+  'Phys.org': 0.55,
+  ScienceDaily: 0.5,
+  'Nature News': 0.95,
+};
+
+const SCORE_WEIGHTS = { citas: 0.4, prestigio: 0.25, crossList: 0.2, recencia: 0.15 };
+
+function clamp01(x) {
+  return Math.max(0, Math.min(1, x));
+}
+
+function computeScore({ fuente, fecha, citations = null, crossListCount = null, refDate }) {
+  const recencyDays = clamp01(1 - daysBetween(new Date(fecha), refDate) / 30);
+  const citationScore = citations == null ? 0 : clamp01(Math.log10(1 + citations) / Math.log10(1 + 500));
+  const crossListScore = crossListCount == null ? 0 : clamp01((crossListCount - 1) / 5);
+  const prestige = SOURCE_PRESTIGE[fuente] ?? 0.5;
+  const raw =
+    SCORE_WEIGHTS.citas * citationScore +
+    SCORE_WEIGHTS.prestigio * prestige +
+    SCORE_WEIGHTS.crossList * crossListScore +
+    SCORE_WEIGHTS.recencia * recencyDays;
+  return Math.round(clamp01(raw) * 100);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers
+// ---------------------------------------------------------------------------
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchJson(url, options = {}) {
+  const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' }, ...options });
+  if (!res.ok) throw new Error(`HTTP ${res.status} en ${url}`);
+  return res.json();
+}
+
+async function fetchText(url, options = {}) {
+  const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, ...options });
+  if (!res.ok) throw new Error(`HTTP ${res.status} en ${url}`);
+  return res.text();
+}
+
+/** Envuelve la ingesta de una fuente para que nunca rompa el resto del script. */
+async function runSource(nombre, stats, fn) {
+  const entry = { fuente: nombre, ok: true, crudos: 0, normalizados: 0, error: null };
+  stats.push(entry);
+  try {
+    const items = await fn();
+    entry.crudos = items.length;
+    entry.normalizados = items.filter(Boolean).length;
+    return items.filter(Boolean);
+  } catch (err) {
+    entry.ok = false;
+    entry.error = err instanceof Error ? err.message : String(err);
+    console.error(`  ✗ ${nombre}: ${entry.error}`);
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// XML/RSS ligero (sin dependencias)
+// ---------------------------------------------------------------------------
+
+function extractTag(block, tag) {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i');
+  const m = re.exec(block);
+  if (!m) return '';
+  return m[1].replace(/^<!\[CDATA\[/, '').replace(/\]\]>$/, '').trim();
+}
+
+function extractAllTags(block, tag) {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'gi');
+  const out = [];
+  let m;
+  while ((m = re.exec(block))) {
+    out.push(m[1].replace(/^<!\[CDATA\[/, '').replace(/\]\]>$/, '').trim());
+  }
+  return out;
+}
+
+function parseRssItems(xml) {
+  const blocks = extractAllTags(xml, 'item');
+  return blocks.map((block) => {
+    const title = decodeEntities(stripHtml(extractTag(block, 'title')));
+    const link = decodeEntities(extractTag(block, 'link')).trim();
+    const description = extractTag(block, 'description') || extractTag(block, 'content:encoded');
+    const pubDateRaw = extractTag(block, 'pubDate') || extractTag(block, 'dc:date');
+    const categories = extractAllTags(block, 'category').map((c) => decodeEntities(c).trim());
+    return { title, link, description, pubDateRaw, categories };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// arXiv
+// ---------------------------------------------------------------------------
+
+const ARXIV_BASE = 'http://export.arxiv.org/api/query';
+let lastArxivRequest = 0;
+
+async function arxivRequest(params) {
+  const waitMs = 3100 - (Date.now() - lastArxivRequest);
+  if (waitMs > 0) await sleep(waitMs);
+  lastArxivRequest = Date.now();
+  const url = `${ARXIV_BASE}?${params.toString()}`;
+  const xml = await fetchText(url);
+  return xml;
+}
+
+function parseArxivEntries(xml) {
+  const blocks = extractAllTags(xml, 'entry');
+  return blocks.map((block) => {
+    const id = extractTag(block, 'id');
+    const arxivId = (id.match(/abs\/([^v]+)/) || [])[1] || id;
+    const title = decodeEntities(stripHtml(extractTag(block, 'title'))).replace(/\s+/g, ' ');
+    const summary = decodeEntities(stripHtml(extractTag(block, 'summary')));
+    const published = extractTag(block, 'published');
+    const authors = extractAllTags(block, 'author').map((a) => decodeEntities(stripHtml(extractTag(a, 'name'))));
+    const categoryTags = [...block.matchAll(/<category term="([^"]+)"/g)].map((m) => m[1]);
+    const doiMatch = /<arxiv:doi[^>]*>([\s\S]*?)<\/arxiv:doi>/.exec(block);
+    const doi = doiMatch ? decodeEntities(doiMatch[1]).trim() : null;
+    return { arxivId, title, summary, published, authors, categoryTags, doi, url: `https://arxiv.org/abs/${arxivId}` };
+  });
+}
+
+async function fetchArxivForCategory(categoria, year, month) {
+  const last = lastDayOfMonth(year, month);
+  const from = `${year}${String(month).padStart(2, '0')}010000`;
+  const to = `${year}${String(month).padStart(2, '0')}${String(last).padStart(2, '0')}2359`;
+  const groups = ARXIV_QUERY_GROUPS[categoria];
+  const catQuery = groups.length > 1 ? `(${groups.join('+OR+')})` : groups[0];
+  const params = new URLSearchParams();
+  params.set('search_query', `${catQuery.replace(/\+/g, ' ')} AND submittedDate:[${from} TO ${to}]`);
+  params.set('sortBy', 'submittedDate');
+  params.set('sortOrder', 'descending');
+  params.set('max_results', '250');
+  const xml = await arxivRequest(params);
+  return parseArxivEntries(xml);
+}
+
+async function fetchArxiv(year, month, refDate) {
+  const seen = new Map();
+  for (const categoria of CATEGORIES) {
+    const entries = await fetchArxivForCategory(categoria, year, month);
+    for (const e of entries) {
+      if (seen.has(e.arxivId)) continue;
+      const categorias = [...mapArxivCategories(e.categoryTags)];
+      if (categorias.length === 0) continue;
+      const item = {
+        id: slugId('arxiv', e.arxivId),
+        tipo: 'paper',
+        titulo: e.title,
+        resumen: truncate(e.summary),
+        autores: e.authors,
+        categorias,
+        fecha: e.published,
+        fuente: 'arXiv',
+        url: e.url,
+        doi: e.doi ? normalizeDoi(e.doi) : undefined,
+        licencia: 'arXiv.org (acceso abierto)',
+        score: computeScore({ fuente: 'arXiv', fecha: e.published, crossListCount: e.categoryTags.length, refDate }),
+      };
+      seen.set(e.arxivId, item);
+    }
+  }
+  return [...seen.values()];
+}
+
+// ---------------------------------------------------------------------------
+// OpenAlex
+// ---------------------------------------------------------------------------
+
+function reconstructAbstract(invertedIndex) {
+  if (!invertedIndex) return '';
+  const positions = [];
+  for (const [word, idxs] of Object.entries(invertedIndex)) {
+    for (const i of idxs) positions[i] = word;
+  }
+  return positions.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+async function fetchOpenAlexForCategory(categoria, year, month) {
+  const last = lastDayOfMonth(year, month);
+  const from = `${year}-${String(month).padStart(2, '0')}-01`;
+  const to = `${year}-${String(month).padStart(2, '0')}-${String(last).padStart(2, '0')}`;
+  const url = new URL('https://api.openalex.org/works');
+  // title_and_abstract.search (en vez del parámetro `search`, que es de
+  // texto completo) evita falsos positivos de papers que solo mencionan el
+  // término de pasada en el cuerpo o las referencias.
+  url.searchParams.set(
+    'filter',
+    `title_and_abstract.search:${SEARCH_TERMS[categoria]},from_publication_date:${from},to_publication_date:${to}`
+  );
+  url.searchParams.set('sort', 'cited_by_count:desc');
+  url.searchParams.set('per-page', String(MAX_PER_CATEGORY));
+  url.searchParams.set('mailto', OPENALEX_MAILTO);
+  url.searchParams.set(
+    'select',
+    'id,doi,title,type,publication_date,authorships,cited_by_count,concepts,abstract_inverted_index,primary_location,open_access'
+  );
+  const data = await fetchJson(url.toString());
+  return data.results || [];
+}
+
+async function fetchOpenAlex(year, month, refDate) {
+  const seen = new Map();
+  for (const categoria of CATEGORIES) {
+    let results = [];
+    try {
+      results = await fetchOpenAlexForCategory(categoria, year, month);
+    } catch (err) {
+      console.error(`  ✗ OpenAlex [${categoria}]: ${err.message}`);
+      continue;
+    }
+    await sleep(150);
+    for (const w of results) {
+      if (!OPENALEX_ARTICLE_TYPES.has(w.type)) continue;
+      // Exigir que la ubicación primaria sea una revista real descarta
+      // depósitos de autopublicación en repositorios genéricos (Zenodo,
+      // GitHub, etc.) que a veces traen metadatos de citas anómalos.
+      if (w.primary_location?.source?.type !== 'journal') continue;
+      const doi = w.doi ? normalizeDoi(w.doi) : null;
+      const key = doi || w.id;
+      if (seen.has(key)) {
+        seen.get(key).categorias = [...new Set([...seen.get(key).categorias, categoria])];
+        continue;
+      }
+      const abstract = truncate(reconstructAbstract(w.abstract_inverted_index));
+      if (!abstract) continue; // sin resumen abierto disponible: descartar
+      // Los concepts de OpenAlex son ruidosos: solo usamos los de campo
+      // amplio (level <= 1) y con confianza razonable (score >= 0.5) para no
+      // asignar categorías espurias (p. ej. "Physics" con score 0).
+      const conceptNames = (w.concepts || [])
+        .filter((c) => c.level <= 1 && c.score >= 0.5)
+        .map((c) => c.display_name)
+        .join(' ');
+      const extraCats = categorizeByKeywords(`${w.title} ${conceptNames}`);
+      const categorias = [...new Set([categoria, ...extraCats])];
+      const licencia = w.open_access?.oa_status
+        ? `Open Access (${w.open_access.oa_status})`
+        : w.primary_location?.license || 'Ver fuente original';
+      const item = {
+        id: slugId('openalex', key),
+        tipo: 'paper',
+        titulo: decodeEntities(w.title || 'Sin título'),
+        resumen: abstract,
+        autores: (w.authorships || []).map((a) => a.author?.display_name).filter(Boolean),
+        categorias,
+        fecha: w.publication_date,
+        fuente: 'OpenAlex',
+        url: w.primary_location?.landing_page_url || w.id,
+        doi: doi || undefined,
+        licencia,
+        score: computeScore({ fuente: 'OpenAlex', fecha: w.publication_date, citations: w.cited_by_count, refDate }),
+      };
+      seen.set(key, item);
+    }
+  }
+  return [...seen.values()];
+}
+
+// ---------------------------------------------------------------------------
+// bioRxiv
+// ---------------------------------------------------------------------------
+
+const BIORXIV_MAX_PAGES = 300;
+
+async function fetchBioRxiv(year, month, refDate) {
+  const last = lastDayOfMonth(year, month);
+  const from = `${year}-${String(month).padStart(2, '0')}-01`;
+  const to = `${year}-${String(month).padStart(2, '0')}-${String(last).padStart(2, '0')}`;
+  const results = [];
+  let cursor = 0;
+  for (let page = 0; page < BIORXIV_MAX_PAGES; page++) {
+    const url = `https://api.biorxiv.org/details/biorxiv/${from}/${to}/${cursor}`;
+    const data = await fetchJson(url);
+    const collection = data.collection || [];
+    results.push(...collection);
+    const count = data.messages?.[0]?.count ?? collection.length;
+    const total = Number(data.messages?.[0]?.total ?? 0);
+    if (count === 0 || cursor + count >= total) break;
+    cursor += count;
+    await sleep(120);
+  }
+
+  const seen = new Map();
+  for (const p of results) {
+    const doi = p.doi ? normalizeDoi(p.doi) : null;
+    const key = doi || `${p.title}-${p.date}`;
+    if (seen.has(key)) continue;
+    const mapped = BIORXIV_CATEGORY_MAP[p.category?.toLowerCase()] || [];
+    const categorias = mapped.length ? mapped : [...categorizeByKeywords(`${p.title} ${p.abstract}`)];
+    if (categorias.length === 0) continue;
+    const licenseMap = { cc_by: 'CC BY', cc_by_nc: 'CC BY-NC', cc_by_nd: 'CC BY-ND', cc_by_nc_nd: 'CC BY-NC-ND', cc0: 'CC0', cc_no: 'Todos los derechos reservados' };
+    seen.set(key, {
+      id: slugId('biorxiv', key),
+      tipo: 'paper',
+      titulo: decodeEntities(p.title),
+      resumen: truncate(decodeEntities(p.abstract || '')),
+      autores: (p.authors || '').split(';').map((a) => a.trim()).filter(Boolean),
+      categorias,
+      fecha: p.date,
+      fuente: 'bioRxiv',
+      url: `https://doi.org/${p.doi}`,
+      doi: doi || undefined,
+      licencia: licenseMap[p.license] || p.license || 'Ver fuente original',
+      score: computeScore({ fuente: 'bioRxiv', fecha: p.date, refDate }),
+    });
+  }
+  return [...seen.values()];
+}
+
+// ---------------------------------------------------------------------------
+// Europe PMC
+// ---------------------------------------------------------------------------
+
+async function fetchEuropePmcForCategory(categoria, year, month) {
+  const last = lastDayOfMonth(year, month);
+  const from = `${year}-${String(month).padStart(2, '0')}-01`;
+  const to = `${year}-${String(month).padStart(2, '0')}-${String(last).padStart(2, '0')}`;
+  // Restringido a TITLE/ABSTRACT (no texto completo) para evitar falsos
+  // positivos por menciones de pasada en el cuerpo del artículo.
+  const query = `(TITLE:${SEARCH_TERMS[categoria]} OR ABSTRACT:${SEARCH_TERMS[categoria]}) AND FIRST_PDATE:[${from} TO ${to}] AND HAS_ABSTRACT:Y`;
+  const url = new URL('https://www.ebi.ac.uk/europepmc/webservices/rest/search');
+  url.searchParams.set('query', query);
+  url.searchParams.set('format', 'json');
+  url.searchParams.set('pageSize', '100');
+  url.searchParams.set('resultType', 'core');
+  url.searchParams.set('sort', 'CITED desc');
+  const data = await fetchJson(url.toString());
+  return data.resultList?.result || [];
+}
+
+async function fetchEuropePmc(year, month, refDate) {
+  const seen = new Map();
+  for (const categoria of CATEGORIES) {
+    let results = [];
+    try {
+      results = await fetchEuropePmcForCategory(categoria, year, month);
+    } catch (err) {
+      console.error(`  ✗ Europe PMC [${categoria}]: ${err.message}`);
+      continue;
+    }
+    await sleep(200);
+    for (const r of results) {
+      if (!r.abstractText) continue;
+      const doi = r.doi ? normalizeDoi(r.doi) : null;
+      const key = doi || r.id;
+      if (seen.has(key)) {
+        seen.get(key).categorias = [...new Set([...seen.get(key).categorias, categoria])];
+        continue;
+      }
+      const fecha = r.firstPublicationDate || r.electronicPublicationDate || `${r.pubYear}-01-01`;
+      const extraCats = categorizeByKeywords(`${r.title} ${r.abstractText}`);
+      const categorias = [...new Set([categoria, ...extraCats])];
+      const autores = (r.authorList?.author || []).map((a) => a.fullName).filter(Boolean);
+      const item = {
+        id: slugId('europepmc', key),
+        tipo: 'paper',
+        titulo: decodeEntities(stripHtml(r.title || 'Sin título')),
+        resumen: truncate(decodeEntities(stripHtml(r.abstractText))),
+        autores,
+        categorias,
+        fecha,
+        fuente: 'Europe PMC',
+        url: doi ? `https://doi.org/${doi}` : `https://europepmc.org/article/${r.source}/${r.id}`,
+        doi: doi || undefined,
+        licencia: r.isOpenAccess === 'Y' ? 'Open Access' : 'Ver fuente original',
+        score: computeScore({ fuente: 'Europe PMC', fecha, citations: r.citedByCount, refDate }),
+      };
+      seen.set(key, item);
+    }
+  }
+  return [...seen.values()];
+}
+
+// ---------------------------------------------------------------------------
+// RSS de noticias
+// ---------------------------------------------------------------------------
+
+const RSS_FEEDS = [
+  { fuente: 'Quanta Magazine', url: 'https://www.quantamagazine.org/feed/' },
+  { fuente: 'Phys.org', url: 'https://phys.org/rss-feed/' },
+  { fuente: 'ScienceDaily', url: 'https://www.sciencedaily.com/rss/all.xml' },
+  { fuente: 'Nature News', url: 'https://www.nature.com/nature.rss' },
+];
+
+function parseRssDate(raw) {
+  if (!raw) return null;
+  const d = new Date(raw);
+  if (!Number.isNaN(d.getTime())) return d;
+  // dc:date suele venir como YYYY-MM-DD
+  const iso = /^\d{4}-\d{2}-\d{2}/.exec(raw);
+  return iso ? new Date(raw) : null;
+}
+
+async function fetchRssFeed(fuente, url, year, month, refDate) {
+  const xml = await fetchText(url);
+  const entries = parseRssItems(xml);
+  const out = [];
+  for (const e of entries) {
+    const fecha = parseRssDate(e.pubDateRaw);
+    if (!fecha) continue;
+    if (fecha.getUTCFullYear() !== year || fecha.getUTCMonth() + 1 !== month) continue;
+    if (!e.title || !e.link) continue;
+    const description = truncate(stripHtml(e.description));
+    if (!description) continue;
+    const nativeCats = new Set();
+    for (const c of e.categories) {
+      const mapped = NEWS_CATEGORY_MAP[c.toLowerCase()];
+      if (mapped) mapped.forEach((m) => nativeCats.add(m));
+    }
+    const categorias = nativeCats.size ? [...nativeCats] : [...categorizeByKeywords(`${e.title} ${description}`)];
+    if (categorias.length === 0) continue;
+    out.push({
+      id: slugId(fuente, e.link),
+      tipo: 'noticia',
+      titulo: decodeEntities(e.title),
+      resumen: description,
+      autores: [],
+      categorias,
+      fecha: fecha.toISOString(),
+      fuente,
+      url: e.link,
+      licencia: 'Ver fuente original',
+      score: computeScore({ fuente, fecha: fecha.toISOString(), refDate }),
+    });
+  }
+  return out;
+}
+
+async function fetchNews(year, month, refDate) {
+  const all = [];
+  for (const feed of RSS_FEEDS) {
+    try {
+      const items = await fetchRssFeed(feed.fuente, feed.url, year, month, refDate);
+      all.push(...items);
+    } catch (err) {
+      console.error(`  ✗ ${feed.fuente}: ${err.message}`);
+    }
+  }
+  return all;
+}
+
+// ---------------------------------------------------------------------------
+// Deduplicación global (por DOI y por título normalizado)
+// ---------------------------------------------------------------------------
+
+function dedupeItems(items) {
+  const byDoi = new Map();
+  const byTitle = new Map();
+  const out = [];
+
+  for (const item of items) {
+    const doiKey = item.doi ? normalizeDoi(item.doi) : null;
+    const titleKey = normalizeTitleKey(item.titulo);
+
+    const existingKey = (doiKey && byDoi.get(doiKey)) ?? byTitle.get(titleKey);
+    if (existingKey !== undefined) {
+      const existing = out[existingKey];
+      // Nos quedamos con el de mayor score, mezclando categorías.
+      existing.categorias = [...new Set([...existing.categorias, ...item.categorias])];
+      if (item.score > existing.score) {
+        const idx = existingKey;
+        out[idx] = { ...item, categorias: existing.categorias };
+      }
+      continue;
+    }
+
+    const idx = out.length;
+    out.push(item);
+    if (doiKey) byDoi.set(doiKey, idx);
+    byTitle.set(titleKey, idx);
+  }
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Limitar a ~150 ítems por categoría y mes, ordenados por score
+// ---------------------------------------------------------------------------
+
+function capByCategory(items) {
+  // Para cada categoría, quedarnos solo con sus ~150 mejores ítems. Un ítem
+  // multi-categoría puede sobrevivir por más de una categoría, pero su lista
+  // `categorias` final se recorta a aquellas en las que realmente entró en el
+  // top, para que el recuento por categoría nunca supere MAX_PER_CATEGORY.
+  const topIdsByCategory = new Map();
+  for (const categoria of CATEGORIES) {
+    const top = items
+      .filter((it) => it.categorias.includes(categoria))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, MAX_PER_CATEGORY);
+    topIdsByCategory.set(categoria, new Set(top.map((it) => it.id)));
+  }
+
+  const result = [];
+  for (const item of items) {
+    const prunedCategorias = CATEGORIES.filter((c) => topIdsByCategory.get(c).has(item.id));
+    if (prunedCategorias.length === 0) continue;
+    result.push({ ...item, categorias: prunedCategorias });
+  }
+  return result.sort((a, b) => b.score - a.score);
+}
+
+// ---------------------------------------------------------------------------
+// Índice ligero global (últimos MONTHS_TO_KEEP meses)
+// ---------------------------------------------------------------------------
+
+async function rebuildIndex(currentYear, currentMonth) {
+  await mkdir(ITEMS_DIR, { recursive: true });
+  const files = (await readdir(ITEMS_DIR)).filter((f) => /^\d{4}-\d{2}\.json$/.test(f));
+
+  const oldestAllowed = monthsAgo(currentYear, currentMonth, MONTHS_TO_KEEP - 1);
+  const oldestKey = monthKey(oldestAllowed.year, oldestAllowed.month);
+
+  const kept = [];
+  for (const file of files.sort()) {
+    const key = file.replace('.json', '');
+    if (key < oldestKey) {
+      continue; // shard antiguo: se ignora en el índice (borrado por separado)
+    }
+    kept.push(file);
+  }
+
+  const indexItems = [];
+  for (const file of kept) {
+    const raw = JSON.parse(await readFile(path.join(ITEMS_DIR, file), 'utf8'));
+    for (const item of raw.items) {
+      const { resumen, autores, ...rest } = item;
+      indexItems.push(rest);
+    }
+  }
+  indexItems.sort((a, b) => (a.fecha < b.fecha ? 1 : -1));
+
+  const index = {
+    generadoEn: new Date().toISOString(),
+    meses: kept.map((f) => f.replace('.json', '')).sort(),
+    total: indexItems.length,
+    items: indexItems,
+  };
+  await writeFile(INDEX_PATH, JSON.stringify(index), 'utf8');
+  return index;
+}
+
+async function pruneOldShards(currentYear, currentMonth) {
+  await mkdir(ITEMS_DIR, { recursive: true });
+  const files = (await readdir(ITEMS_DIR)).filter((f) => /^\d{4}-\d{2}\.json$/.test(f));
+  const oldestAllowed = monthsAgo(currentYear, currentMonth, MONTHS_TO_KEEP - 1);
+  const oldestKey = monthKey(oldestAllowed.year, oldestAllowed.month);
+  const removed = [];
+  for (const file of files) {
+    const key = file.replace('.json', '');
+    if (key < oldestKey) {
+      const { unlink } = await import('node:fs/promises');
+      await unlink(path.join(ITEMS_DIR, file));
+      removed.push(file);
+    }
+  }
+  return removed;
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+async function ingestMonth(monthArg) {
+  const { year, month } = parseMonthArg(monthArg);
+  const key = monthKey(year, month);
+  const last = lastDayOfMonth(year, month);
+  const now = new Date();
+  const isCurrentMonth = year === now.getUTCFullYear() && month === now.getUTCMonth() + 1;
+  const refDate = isCurrentMonth ? now : new Date(Date.UTC(year, month - 1, last, 23, 59, 59));
+
+  console.log(`\n=== Ingesta ${key} ===`);
+  const stats = [];
+
+  console.log('→ arXiv…');
+  const arxivItems = await runSource('arXiv', stats, () => fetchArxiv(year, month, refDate));
+
+  console.log('→ OpenAlex…');
+  const openAlexItems = await runSource('OpenAlex', stats, () => fetchOpenAlex(year, month, refDate));
+
+  console.log('→ bioRxiv…');
+  const bioRxivItems = await runSource('bioRxiv', stats, () => fetchBioRxiv(year, month, refDate));
+
+  console.log('→ Europe PMC…');
+  const europePmcItems = await runSource('Europe PMC', stats, () => fetchEuropePmc(year, month, refDate));
+
+  console.log('→ RSS de noticias…');
+  const newsItems = await runSource('RSS noticias', stats, () => fetchNews(year, month, refDate));
+
+  const all = [...arxivItems, ...openAlexItems, ...bioRxivItems, ...europePmcItems, ...newsItems];
+  const deduped = dedupeItems(all);
+  const capped = capByCategory(deduped);
+
+  await mkdir(ITEMS_DIR, { recursive: true });
+  const outPath = path.join(ITEMS_DIR, `${key}.json`);
+  const payload = {
+    mes: key,
+    generadoEn: new Date().toISOString(),
+    total: capped.length,
+    items: capped,
+  };
+  await writeFile(outPath, JSON.stringify(payload), 'utf8');
+
+  return { key, stats, crudos: all.length, dedupeados: deduped.length, final: capped.length };
+}
+
+function printSummary(results) {
+  console.log('\n=== Resumen de ingesta ===');
+  for (const r of results) {
+    console.log(`\nMes ${r.key}: ${r.crudos} ítems crudos → ${r.dedupeados} tras deduplicar → ${r.final} finales (cap ~150/categoría)`);
+    for (const s of r.stats) {
+      const estado = s.ok ? 'OK' : `ERROR (${s.error})`;
+      console.log(`  ${s.fuente.padEnd(14)} ${String(s.normalizados).padStart(5)} ítems  [${estado}]`);
+    }
+  }
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const months = args.length > 0 ? args : [undefined];
+
+  const results = [];
+  for (const monthArg of months) {
+    const result = await ingestMonth(monthArg);
+    results.push(result);
+  }
+
+  const now = new Date();
+  await pruneOldShards(now.getUTCFullYear(), now.getUTCMonth() + 1);
+  const index = await rebuildIndex(now.getUTCFullYear(), now.getUTCMonth() + 1);
+  console.log(`\n→ index.json actualizado: ${index.total} ítems en ${index.meses.length} meses.`);
+
+  printSummary(results);
+}
+
+main().catch((err) => {
+  console.error('Fallo fatal en la ingesta:', err);
+  process.exitCode = 1;
+});
