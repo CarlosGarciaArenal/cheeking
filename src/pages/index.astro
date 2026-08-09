@@ -1,17 +1,153 @@
 ---
-
+import Layout from "../layouts/Layout.astro";
+import { CATEGORIES } from "../types";
+import { CATEGORY_LABELS } from "../lib/labels";
 ---
 
-<html lang="en">
-	<head>
-		<meta charset="utf-8" />
-		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-		<link rel="icon" href="/favicon.ico" />
-		<meta name="viewport" content="width=device-width" />
-		<meta name="generator" content={Astro.generator} />
-		<title>Astro</title>
-	</head>
-	<body>
-		<h1>Astro</h1>
-	</body>
-</html>
+<Layout>
+  <div class="min-h-screen bg-[var(--bg-page)] text-[var(--text-primary)]">
+    <!-- Cabecera -->
+    <header class="sticky top-0 z-30 border-b bg-[var(--bg-page)]/90 backdrop-blur">
+      <div class="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
+        <a href={import.meta.env.BASE_URL} class="flex items-center gap-2 shrink-0">
+          <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" width="36" height="36" />
+          <span class="leading-tight">
+            <span class="block text-lg font-semibold tracking-tight">Cheeking</span>
+            <span class="block text-xs text-[var(--text-muted)]">Ciencia, sin ruido</span>
+          </span>
+        </a>
+
+        <div class="relative ml-auto min-w-[220px] flex-1 max-w-md">
+          <svg
+            class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[var(--text-muted)]"
+            viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          >
+            <circle cx="11" cy="11" r="7"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <input
+            id="search-input"
+            type="search"
+            placeholder="Buscar por título o resumen…"
+            class="w-full rounded-full border bg-[var(--bg-surface)] py-2 pl-9 pr-4 text-sm outline-none placeholder:text-[var(--text-muted)] focus-visible:border-[var(--brand)]"
+            autocomplete="off"
+          />
+        </div>
+
+        <button
+          id="theme-toggle"
+          type="button"
+          aria-label="Cambiar tema"
+          class="shrink-0 rounded-full border p-2 text-[var(--text-secondary)] hover:text-[var(--brand)]"
+        >
+          <svg id="theme-icon-dark" class="hidden size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>
+          </svg>
+          <svg id="theme-icon-light" class="hidden size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8Z"></path>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Barra de filtros -->
+      <div class="mx-auto max-w-6xl px-4 pb-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <div id="category-chips" class="flex flex-wrap gap-1.5" role="group" aria-label="Filtrar por categoría">
+            {
+              CATEGORIES.map((cat) => (
+                <button
+                  type="button"
+                  data-cat={cat}
+                  class="chip inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--brand)]"
+                  aria-pressed="false"
+                >
+                  <span class="cat-dot size-2 rounded-full" style={`--cat-color: var(--cat-${cat})`} />
+                  {CATEGORY_LABELS[cat]}
+                </button>
+              ))
+            }
+          </div>
+
+          <div class="ml-auto flex flex-wrap items-center gap-2">
+            <div class="inline-flex overflow-hidden rounded-full border text-xs" role="group" aria-label="Tipo de ítem">
+              <button type="button" data-tipo="todos" class="tipo-btn px-3 py-1.5 font-medium" aria-pressed="true">Todos</button>
+              <button type="button" data-tipo="paper" class="tipo-btn border-l px-3 py-1.5 font-medium" aria-pressed="false">Papers</button>
+              <button type="button" data-tipo="noticia" class="tipo-btn border-l px-3 py-1.5 font-medium" aria-pressed="false">Noticias</button>
+            </div>
+
+            <label class="flex items-center gap-1 text-xs text-[var(--text-secondary)]">
+              Desde
+              <input id="date-from" type="month" class="rounded-md border bg-[var(--bg-surface)] px-2 py-1 text-xs" />
+            </label>
+            <label class="flex items-center gap-1 text-xs text-[var(--text-secondary)]">
+              Hasta
+              <input id="date-to" type="month" class="rounded-md border bg-[var(--bg-surface)] px-2 py-1 text-xs" />
+            </label>
+
+            <label class="flex items-center gap-1 text-xs text-[var(--text-secondary)]">
+              Orden
+              <select id="sort-select" class="rounded-md border bg-[var(--bg-surface)] px-2 py-1 text-xs">
+                <option value="relevancia">Relevancia</option>
+                <option value="fecha">Más reciente</option>
+              </select>
+            </label>
+
+            <button
+              id="clear-filters"
+              type="button"
+              class="rounded-full border px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--brand)] hover:text-[var(--brand)]"
+            >
+              Limpiar filtros
+            </button>
+          </div>
+        </div>
+
+        <!-- Chips de subcategoría (solo cuando informática está seleccionada) -->
+        <div id="subcat-row" class="mt-2 hidden flex-wrap gap-1.5 border-t pt-2"></div>
+      </div>
+    </header>
+
+    <main class="mx-auto max-w-6xl px-4 py-6">
+      <p id="results-count" class="mb-4 text-sm text-[var(--text-muted)]"></p>
+
+      <div id="results-empty" class="hidden flex-col items-center gap-2 rounded-xl border border-dashed py-16 text-center">
+        <p class="text-base font-medium">Sin resultados con estos filtros</p>
+        <p id="results-empty-detail" class="max-w-md text-sm text-[var(--text-muted)]"></p>
+        <button id="results-empty-clear" type="button" class="mt-2 rounded-full bg-[var(--brand)] px-4 py-1.5 text-sm font-medium text-[var(--brand-contrast)]">
+          Limpiar filtros
+        </button>
+      </div>
+
+      <div id="results-grid" class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"></div>
+
+      <div id="scroll-sentinel" class="h-10"></div>
+      <p id="loading-indicator" class="hidden py-6 text-center text-sm text-[var(--text-muted)]">Cargando…</p>
+    </main>
+
+    <footer class="mx-auto max-w-6xl px-4 pb-10 pt-4 text-xs text-[var(--text-muted)]">
+      <p>Cheeking agrega metadatos abiertos (título, resumen, autores, enlace) de arXiv, OpenAlex, bioRxiv, medRxiv, Europe PMC y RSS de ciencia. Nunca reproduce el texto completo de los artículos originales.</p>
+    </footer>
+  </div>
+
+  <!-- Panel lateral -->
+  <div id="panel-overlay" class="fixed inset-0 z-40 hidden bg-black/40" aria-hidden="true"></div>
+  <aside
+    id="panel"
+    class="fixed right-0 top-0 z-50 h-full w-full max-w-lg translate-x-full overflow-y-auto bg-[var(--bg-surface)] shadow-2xl transition-transform duration-200"
+    aria-hidden="true"
+    aria-label="Detalle del ítem"
+  >
+    <div class="sticky top-0 flex items-center justify-between border-b bg-[var(--bg-surface)] px-5 py-3">
+      <span class="text-sm font-medium text-[var(--text-muted)]">Detalle</span>
+      <button id="panel-close" type="button" aria-label="Cerrar" class="rounded-full p-1.5 text-[var(--text-secondary)] hover:text-[var(--brand)]">
+        <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M6 6l12 12M18 6 6 18"></path>
+        </svg>
+      </button>
+    </div>
+    <div id="panel-content" class="px-5 py-4"></div>
+  </aside>
+
+  <script src="../scripts/app.ts"></script>
+</Layout>

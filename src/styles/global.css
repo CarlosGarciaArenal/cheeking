@@ -1,1 +1,155 @@
 @import "tailwindcss";
+
+/* Modo oscuro por defecto (ver CLAUDE.md § Diseño): el toggle controla
+   [data-theme], no la preferencia del SO. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  color-scheme: light;
+
+  --bg-page: #f9f9f7;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f3f4f2;
+  --text-primary: #0b0b0b;
+  --text-secondary: #52514e;
+  --text-muted: #898781;
+  --border: rgba(11, 11, 11, 0.1);
+  --border-strong: rgba(11, 11, 11, 0.18);
+
+  /* Marca (CLAUDE.md § Marca) */
+  --brand: #0f766e;
+  --brand-contrast: #ffffff;
+  --brand-tint: #ccfbf1;
+
+  /* Paleta categórica: 9 hues fijas, un dot + etiqueta de texto siempre
+     acompaña al color (nunca color solo) en tarjetas y chips. */
+  --cat-informatica: #2a78d6;
+  --cat-matematicas: #4a3aa7;
+  --cat-fisica: #e34948;
+  --cat-biologia: #1a8f1a;
+  --cat-quimica: #eb6834;
+  --cat-astronomia: #1baf7a;
+  --cat-ciencia-datos: #c98500;
+  --cat-neurociencia: #d55181;
+  --cat-ciencias-tierra: #92603a;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-page: #0d0d0d;
+  --bg-surface: #171716;
+  --bg-surface-2: #1f1f1e;
+  --text-primary: #ffffff;
+  --text-secondary: #c3c2b7;
+  --text-muted: #898781;
+  --border: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  --brand: #2dd4bf;
+  --brand-contrast: #05221f;
+  --brand-tint: #0f766e33;
+
+  --cat-informatica: #5b9be8;
+  --cat-matematicas: #9085e9;
+  --cat-fisica: #e66767;
+  --cat-biologia: #4cbf4c;
+  --cat-quimica: #f08a5a;
+  --cat-astronomia: #3fcf9a;
+  --cat-ciencia-datos: #e0a53d;
+  --cat-neurociencia: #e483ab;
+  --cat-ciencias-tierra: #b8814f;
+}
+
+html {
+  background: var(--bg-page);
+}
+
+body {
+  background: var(--bg-page);
+  color: var(--text-primary);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+* {
+  border-color: var(--border);
+}
+
+::selection {
+  background: var(--brand);
+  color: var(--brand-contrast);
+}
+
+:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.line-clamp-3 {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.cat-dot {
+  background: var(--cat-color, var(--text-muted));
+}
+
+.cat-text {
+  color: var(--cat-color, var(--text-secondary));
+}
+
+/* Chips activas (categoría/subcategoría) y enlaces: acento de marca. */
+a {
+  color: var(--brand);
+}
+
+.chip[aria-pressed="true"] {
+  border-color: var(--brand);
+  background: color-mix(in oklab, var(--brand) 14%, transparent);
+  color: var(--brand);
+}
+
+.tipo-btn {
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+}
+
+.tipo-btn[aria-pressed="true"] {
+  background: var(--brand);
+  color: var(--brand-contrast);
+}
+
+.subcat-chip[aria-pressed="true"] {
+  border-color: var(--brand);
+  background: color-mix(in oklab, var(--brand) 14%, transparent);
+  color: var(--brand);
+}
+
+.card {
+  background: var(--bg-surface);
+}
+
+.card:hover {
+  border-color: var(--brand);
+}
+
+.btn-brand {
+  background: var(--brand);
+  color: var(--brand-contrast);
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-fade-in {
+  animation: fade-in 0.15s ease-out;
+}

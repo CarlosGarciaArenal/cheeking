@@ -19,6 +19,9 @@ export const SUBCATEGORIES = {
     'robotica',
     'ciberseguridad',
     'sistemas-y-redes',
+    'hpc-y-computacion-paralela',
+    'arquitectura-y-hardware',
+    'senales-y-electronica',
     'bases-de-datos',
     'ingenieria-software',
     'algoritmos-y-complejidad',
@@ -47,10 +50,14 @@ export const ARXIV_SUBCATEGORY_MAP = {
     'cs.CL': 'procesamiento-lenguaje-natural',
     'cs.RO': 'robotica',
     'cs.CR': 'ciberseguridad',
-    'cs.DC': 'sistemas-y-redes',
-    'cs.NI': 'sistemas-y-redes',
     'cs.OS': 'sistemas-y-redes',
-    'cs.PF': 'sistemas-y-redes',
+    'cs.NI': 'sistemas-y-redes',
+    'cs.DC': 'hpc-y-computacion-paralela',
+    'cs.PF': 'hpc-y-computacion-paralela',
+    'cs.AR': 'arquitectura-y-hardware',
+    'eess.SY': 'arquitectura-y-hardware',
+    'eess.SP': 'senales-y-electronica',
+    'eess.IV': 'senales-y-electronica',
     'cs.DB': 'bases-de-datos',
     'cs.SE': 'ingenieria-software',
     'cs.DS': 'algoritmos-y-complejidad',
@@ -78,6 +85,16 @@ export const ARXIV_COMPOUND_RULES = {
       test: (codes) => codes.includes('cs.ET') && codes.some((c) => c.startsWith('quant-ph')),
     },
   ],
+};
+
+// Si la categoría primaria de un paper ya es una de estas (los subcampos con
+// más volumen, con diferencia), sus cross-lists dejan de asignar subcategoría
+// propia. Sin esto, un paper cuya primaria es cs.LG y cross-listea a cs.AR
+// (arquitectura) se cuela en arquitectura-y-hardware sin serlo realmente, y
+// esos falsos positivos desplazan a los papers de hardware genuinos en
+// subcategorías de pool pequeño.
+export const ARXIV_DOMINANT_PRIMARY = {
+  informatica: new Set(['cs.AI', 'cs.LG', 'cs.CV', 'cs.CL']),
 };
 
 // Nivel de confianza 2 (medio): OpenAlex, topics/concepts.
@@ -152,18 +169,30 @@ function normalizeArxivCode(code) {
 }
 
 /**
- * Alta confianza: mapeo directo desde categoría primaria + cross-lists de
- * arXiv. `codes` son los términos <category term="..."> tal cual (p. ej.
- * ['cs.CV', 'cs.AI']).
+ * Alta confianza: mapeo desde categoría primaria + cross-lists de arXiv, con
+ * una salvedad: la primaria siempre asigna su subcategoría, pero los
+ * cross-lists solo asignan la suya si la primaria del paper no está en
+ * ARXIV_DOMINANT_PRIMARY para esa categoría (ver comentario ahí). `codes`
+ * son los términos <category term="..."> tal cual (p. ej. ['cs.CV', 'cs.AI']).
  */
-export function subcategoriasFromArxiv(categorias, codes) {
+export function subcategoriasFromArxiv(categorias, primaryCode, codes) {
   const result = new Set();
+  const primary = primaryCode ? normalizeArxivCode(primaryCode) : null;
   for (const categoria of categorias) {
     const map = ARXIV_SUBCATEGORY_MAP[categoria];
     if (map) {
-      for (const rawCode of codes) {
-        const sub = map[normalizeArxivCode(rawCode)];
-        if (sub) result.add(sub);
+      const primarySub = primary ? map[primary] : undefined;
+      if (primarySub) result.add(primarySub);
+
+      const dominant = ARXIV_DOMINANT_PRIMARY[categoria];
+      const crossListsAllowed = !primary || !dominant?.has(primary);
+      if (crossListsAllowed) {
+        for (const rawCode of codes) {
+          const code = normalizeArxivCode(rawCode);
+          if (code === primary) continue;
+          const sub = map[code];
+          if (sub) result.add(sub);
+        }
       }
     }
     const rules = ARXIV_COMPOUND_RULES[categoria];

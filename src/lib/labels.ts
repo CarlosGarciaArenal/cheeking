@@ -1,0 +1,30 @@
+export const CATEGORY_LABELS: Record<string, string> = {
+  informatica: "Informática",
+  matematicas: "Matemáticas",
+  fisica: "Física",
+  biologia: "Biología",
+  quimica: "Química",
+  astronomia: "Astronomía",
+  "ciencia-datos": "Ciencia de datos",
+  neurociencia: "Neurociencia",
+  "ciencias-tierra": "Ciencias de la Tierra",
+};
+
+export const SUBCATEGORY_LABELS: Record<string, string> = {
+  "ia-y-aprendizaje-automatico": "IA y aprendizaje automático",
+  "vision-por-computador": "Visión por computador",
+  "procesamiento-lenguaje-natural": "Procesamiento del lenguaje natural",
+  robotica: "Robótica",
+  ciberseguridad: "Ciberseguridad",
+  "sistemas-y-redes": "Sistemas y redes",
+  "hpc-y-computacion-paralela": "HPC y computación paralela",
+  "arquitectura-y-hardware": "Arquitectura y hardware",
+  "senales-y-electronica": "Señales y electrónica",
+  "bases-de-datos": "Bases de datos",
+  "ingenieria-software": "Ingeniería del software",
+  "algoritmos-y-complejidad": "Algoritmos y complejidad",
+  "interaccion-persona-ordenador": "Interacción persona-ordenador",
+  "graficos-y-multimedia": "Gráficos y multimedia",
+  "computacion-cuantica": "Computación cuántica",
+  "informatica-y-sociedad": "Informática y sociedad",
+};

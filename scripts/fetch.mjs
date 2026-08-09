@@ -235,16 +235,58 @@ function mapArxivCategories(codes) {
 }
 
 // Grupos de consulta arXiv por cada una de nuestras categorías.
+//
+// Antes usábamos comodines (cat:cs.*, cat:math.*...) en una sola petición
+// con un único max_results compartido: el subcampo con más volumen (p. ej.
+// cs.LG dentro de cs.*) se comía el cupo entero y los subcampos pequeños
+// nunca aparecían. `perCategory` sustituye eso por una petición — y un
+// max_results — por cada categoría arXiv individual. `combined` mantiene el
+// comportamiento antiguo (varios códigos en una sola petición) para los
+// grupos que no presentan ese problema o que no se ha pedido tocar.
+//
+// Los códigos de fisica excluyen physics.chem-ph/geo-ph/ao-ph/bio-ph/data-an:
+// ya se consultan aparte bajo quimica/ciencias-tierra/biologia/ciencia-datos,
+// y duplicarlos aquí solo gastaría peticiones sin aportar cobertura nueva.
 const ARXIV_QUERY_GROUPS = {
-  informatica: ['cat:cs.*', 'cat:eess.*'],
-  matematicas: ['cat:math.*'],
-  fisica: ['cat:physics.*', 'cat:cond-mat.*', 'cat:hep-th', 'cat:hep-ph', 'cat:hep-lat', 'cat:hep-ex', 'cat:gr-qc', 'cat:quant-ph', 'cat:nucl-th', 'cat:nucl-ex', 'cat:math-ph'],
-  biologia: ['cat:q-bio.*'],
-  quimica: ['cat:physics.chem-ph'],
-  astronomia: ['cat:astro-ph.*'],
-  'ciencia-datos': ['cat:stat.*', 'cat:cs.LG', 'cat:cs.AI'],
-  neurociencia: ['cat:q-bio.NC'],
-  'ciencias-tierra': ['cat:physics.geo-ph', 'cat:physics.ao-ph'],
+  informatica: {
+    perCategory: [
+      'cs.AI', 'cs.AR', 'cs.CC', 'cs.CE', 'cs.CG', 'cs.CL', 'cs.CR', 'cs.CV', 'cs.CY', 'cs.DB',
+      'cs.DC', 'cs.DL', 'cs.DM', 'cs.DS', 'cs.ET', 'cs.FL', 'cs.GL', 'cs.GR', 'cs.GT', 'cs.HC',
+      'cs.IR', 'cs.IT', 'cs.LG', 'cs.LO', 'cs.MA', 'cs.MM', 'cs.MS', 'cs.NA', 'cs.NE', 'cs.NI',
+      'cs.OH', 'cs.OS', 'cs.PF', 'cs.PL', 'cs.RO', 'cs.SC', 'cs.SD', 'cs.SE', 'cs.SI',
+      'eess.SP', 'eess.SY', 'eess.IV',
+    ],
+    maxPerCategory: 120,
+  },
+  matematicas: {
+    perCategory: [
+      'math.AC', 'math.AG', 'math.AP', 'math.AT', 'math.CA', 'math.CO', 'math.CT', 'math.CV',
+      'math.DG', 'math.DS', 'math.FA', 'math.GM', 'math.GN', 'math.GR', 'math.GT', 'math.HO',
+      'math.IT', 'math.KT', 'math.LO', 'math.MG', 'math.MP', 'math.NA', 'math.NT', 'math.OA',
+      'math.OC', 'math.PR', 'math.QA', 'math.RA', 'math.RT', 'math.SG', 'math.SP', 'math.ST',
+    ],
+    maxPerCategory: 120,
+  },
+  fisica: {
+    perCategory: [
+      'physics.acc-ph', 'physics.app-ph', 'physics.atm-clus', 'physics.atom-ph', 'physics.class-ph',
+      'physics.comp-ph', 'physics.ed-ph', 'physics.flu-dyn', 'physics.gen-ph', 'physics.hist-ph',
+      'physics.ins-det', 'physics.med-ph', 'physics.optics', 'physics.plasm-ph', 'physics.pop-ph',
+      'physics.soc-ph', 'physics.space-ph',
+    ],
+    maxPerCategory: 120,
+    combined: ['cond-mat.*', 'hep-th', 'hep-ph', 'hep-lat', 'hep-ex', 'gr-qc', 'quant-ph', 'nucl-th', 'nucl-ex', 'math-ph'],
+    maxCombined: 250,
+  },
+  biologia: {
+    perCategory: ['q-bio.BM', 'q-bio.CB', 'q-bio.GN', 'q-bio.MN', 'q-bio.NC', 'q-bio.OT', 'q-bio.PE', 'q-bio.QM', 'q-bio.SC', 'q-bio.TO'],
+    maxPerCategory: 120,
+  },
+  quimica: { combined: ['physics.chem-ph'], maxCombined: 250 },
+  astronomia: { combined: ['astro-ph.*'], maxCombined: 250 },
+  'ciencia-datos': { combined: ['stat.*', 'cs.LG', 'cs.AI'], maxCombined: 250 },
+  neurociencia: { combined: ['q-bio.NC'], maxCombined: 250 },
+  'ciencias-tierra': { combined: ['physics.geo-ph', 'physics.ao-ph'], maxCombined: 250 },
 };
 
 // bioRxiv: categoría propia -> una o más de nuestras 9 categorías.
@@ -437,6 +479,15 @@ async function fetchText(url, options = {}) {
  * intermitentes bajo paginación intensiva (arXiv, bioRxiv, medRxiv), para
  * que un fallo puntual no tire toda la consulta.
  */
+// Tope duro para Retry-After: un servidor bajo throttle severo puede pedir
+// horas de espera (OpenAlex ha llegado a pedir Retry-After: 36366, >10h) —
+// sin este tope, sleep(retryAfterMs) deja el proceso de ingesta colgado
+// horas sin ningún error visible (CPU ~0%, "Responding: true", nada en el
+// log). Por encima del tope simplemente fallamos rápido y el llamador decide
+// (reintentar más tarde, seguir con otra fuente, etc.), en vez de bloquear
+// toda la ingesta del mes.
+const MAX_RETRY_AFTER_MS = 30_000;
+
 async function fetchWithRetry(url, { as = 'text', maxAttempts = 3, timeoutMs = 20_000, baseDelayMs = 1000 } = {}) {
   let lastErr;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -450,15 +501,16 @@ async function fetchWithRetry(url, { as = 'text', maxAttempts = 3, timeoutMs = 2
       if (!res.ok) {
         const err = new Error(`HTTP ${res.status} en ${url}`);
         err.status = res.status;
-        err.retryAfterMs = res.headers.get('retry-after') ? Number(res.headers.get('retry-after')) * 1000 : null;
+        const retryAfterHeader = res.headers.get('retry-after');
+        err.retryAfterMs = retryAfterHeader ? Math.min(Number(retryAfterHeader) * 1000, MAX_RETRY_AFTER_MS) : null;
         throw err;
       }
       return as === 'json' ? await res.json() : await res.text();
     } catch (err) {
       lastErr = err.name === 'AbortError' ? new Error(`timeout tras ${timeoutMs}ms en ${url}`) : err;
       if (attempt < maxAttempts) {
-        // Si el servidor indica Retry-After (típico en 429), lo respetamos en
-        // vez del backoff exponencial por defecto.
+        // Si el servidor indica Retry-After (típico en 429), lo respetamos
+        // (con tope) en vez del backoff exponencial por defecto.
         const delay = lastErr.retryAfterMs ?? baseDelayMs * 2 ** (attempt - 1) + Math.floor(Math.random() * 250);
         await sleep(delay);
       }
@@ -532,17 +584,22 @@ function parseRssItems(xml) {
 // ---------------------------------------------------------------------------
 
 const ARXIV_BASE = 'http://export.arxiv.org/api/query';
+const ARXIV_SPACING_MS = 3100;
 let lastArxivRequest = 0;
 
+// Un backoff corto (segundos) no sirve contra el 429 sostenido que devuelve
+// arXiv tras una ráfaga de decenas de peticiones seguidas — reintentar
+// rápido varias veces solo añade más peticiones durante la ventana de
+// bloqueo y probablemente la alarga. arxivRequest hace UN intento (sin
+// reintentos internos); quien la llama decide si vale la pena esperar un
+// enfriamiento largo y reintentar, o simplemente registrar el fallo y seguir
+// con la siguiente categoría (ver fetchArxivForCategory).
 async function arxivRequest(params) {
-  const waitMs = 3100 - (Date.now() - lastArxivRequest);
+  const waitMs = ARXIV_SPACING_MS - (Date.now() - lastArxivRequest);
   if (waitMs > 0) await sleep(waitMs);
   lastArxivRequest = Date.now();
   const url = `${ARXIV_BASE}?${params.toString()}`;
-  // arXiv devuelve 429 con cierta frecuencia bajo ráfagas de tráfico ajenas;
-  // 3 intentos con backoff exponencial evitan perder el mes entero por un
-  // fallo puntual de una sola categoría.
-  return fetchTextRetry(url, { maxAttempts: 3, timeoutMs: 20_000 });
+  return fetchTextRetry(url, { maxAttempts: 1, timeoutMs: 20_000 });
 }
 
 function parseArxivEntries(xml) {
@@ -555,30 +612,111 @@ function parseArxivEntries(xml) {
     const published = extractTag(block, 'published');
     const authors = extractAllTags(block, 'author').map((a) => decodeEntities(stripHtml(extractTag(a, 'name'))));
     const categoryTags = [...block.matchAll(/<category term="([^"]+)"/g)].map((m) => m[1]);
+    const primaryMatch = /<arxiv:primary_category[^>]*\sterm="([^"]+)"/.exec(block);
+    const primaryCategory = primaryMatch ? primaryMatch[1] : categoryTags[0] ?? null;
     const doiMatch = /<arxiv:doi[^>]*>([\s\S]*?)<\/arxiv:doi>/.exec(block);
     const doi = doiMatch ? decodeEntities(doiMatch[1]).trim() : null;
-    return { arxivId, title, summary, published, authors, categoryTags, doi, url: `https://arxiv.org/abs/${arxivId}` };
+    return { arxivId, title, summary, published, authors, categoryTags, primaryCategory, doi, url: `https://arxiv.org/abs/${arxivId}` };
   });
+}
+
+async function fetchArxivQuery(catQuery, maxResults, from, to) {
+  const params = new URLSearchParams();
+  params.set('search_query', `${catQuery} AND submittedDate:[${from} TO ${to}]`);
+  params.set('sortBy', 'submittedDate');
+  params.set('sortOrder', 'descending');
+  params.set('max_results', String(maxResults));
+  const xml = await arxivRequest(params);
+  return parseArxivEntries(xml);
+}
+
+// Consultar por categoría individual (en vez de comodín) multiplica el
+// número de peticiones por mes. En la práctica, arXiv responde con 429
+// sostenido tras varias decenas de peticiones seguidas — un backoff corto no
+// lo resuelve (solo genera más peticiones durante la ventana de bloqueo, que
+// probablemente la alarga). fetchArxivQueryWithCooldown implementa un
+// disyuntor: en un 429, espera un enfriamiento largo (que escala si se repite)
+// y reintenta una vez; si tras varias rachas seguimos bloqueados, se rinde
+// para el resto del mes en vez de seguir golpeando la API sin resultado.
+const ARXIV_BASE_COOLDOWN_MS = 90_000;
+const ARXIV_MAX_COOLDOWN_MS = 300_000;
+const ARXIV_CIRCUIT_BREAKER_THRESHOLD = 3;
+let arxivConsecutive429 = 0;
+let arxivCircuitOpen = false;
+
+async function fetchArxivQueryWithCooldown(catQuery, maxResults, from, to, label) {
+  if (arxivCircuitOpen) throw new Error('circuito abierto (429 sostenido): se omite');
+  try {
+    const entries = await fetchArxivQuery(catQuery, maxResults, from, to);
+    arxivConsecutive429 = 0;
+    return entries;
+  } catch (err) {
+    if (err.status !== 429) throw err;
+    arxivConsecutive429++;
+    if (arxivConsecutive429 > ARXIV_CIRCUIT_BREAKER_THRESHOLD) {
+      arxivCircuitOpen = true;
+      throw new Error(`sigue en 429 tras ${arxivConsecutive429} rachas con enfriamiento; se omite el resto de arXiv este mes`);
+    }
+    const cooldown = Math.min(ARXIV_BASE_COOLDOWN_MS * 2 ** (arxivConsecutive429 - 1), ARXIV_MAX_COOLDOWN_MS);
+    console.error(`    ⏸ arXiv ${label}: HTTP 429 (racha ${arxivConsecutive429}/${ARXIV_CIRCUIT_BREAKER_THRESHOLD}), enfriando ${Math.round(cooldown / 1000)}s…`);
+    await sleep(cooldown);
+    const entries = await fetchArxivQuery(catQuery, maxResults, from, to);
+    arxivConsecutive429 = 0;
+    return entries;
+  }
 }
 
 async function fetchArxivForCategory(categoria, year, month) {
   const last = lastDayOfMonth(year, month);
   const from = `${year}${String(month).padStart(2, '0')}010000`;
   const to = `${year}${String(month).padStart(2, '0')}${String(last).padStart(2, '0')}2359`;
-  const groups = ARXIV_QUERY_GROUPS[categoria];
-  const catQuery = groups.length > 1 ? `(${groups.join('+OR+')})` : groups[0];
-  const params = new URLSearchParams();
-  params.set('search_query', `${catQuery.replace(/\+/g, ' ')} AND submittedDate:[${from} TO ${to}]`);
-  params.set('sortBy', 'submittedDate');
-  params.set('sortOrder', 'descending');
-  params.set('max_results', '250');
-  const xml = await arxivRequest(params);
-  return parseArxivEntries(xml);
+  const group = ARXIV_QUERY_GROUPS[categoria];
+  const entries = [];
+
+  if (group.perCategory) {
+    for (let i = 0; i < group.perCategory.length; i++) {
+      if (arxivCircuitOpen) break;
+      const code = group.perCategory[i];
+      // Cada código es su propia petición: un fallo puntual en uno no debe
+      // perder los otros ~40 (misma lógica que ya aplicamos a nivel de
+      // categoría propia — aquí hace falta también, porque ahora una sola
+      // "categoría" son decenas de peticiones independientes).
+      try {
+        const found = await fetchArxivQueryWithCooldown(`cat:${code}`, group.maxPerCategory, from, to, `[${categoria}] ${code}`);
+        entries.push(...found);
+        console.log(`    arXiv [${categoria}] ${code} (${i + 1}/${group.perCategory.length}): ${found.length} ítems`);
+      } catch (err) {
+        console.error(`    ✗ arXiv [${categoria}] ${code}: ${err.message}`);
+      }
+    }
+  }
+
+  if (group.combined && !arxivCircuitOpen) {
+    const catQuery = group.combined.length > 1 ? `(${group.combined.map((c) => `cat:${c}`).join(' OR ')})` : `cat:${group.combined[0]}`;
+    try {
+      const found = await fetchArxivQueryWithCooldown(catQuery, group.maxCombined ?? 250, from, to, `[${categoria}] combined`);
+      entries.push(...found);
+    } catch (err) {
+      console.error(`    ✗ arXiv [${categoria}] combined: ${err.message}`);
+    }
+  }
+
+  return entries;
 }
 
 async function fetchArxiv(year, month, refDate) {
+  // Cada mes empieza con el disyuntor cerrado: de por medio hay minutos de
+  // bioRxiv/medRxiv/OpenAlex/Europe PMC/RSS, tiempo de sobra para que arXiv
+  // se recupere de un bloqueo del mes anterior.
+  arxivConsecutive429 = 0;
+  arxivCircuitOpen = false;
+
   const seen = new Map();
   for (const categoria of CATEGORIES) {
+    if (arxivCircuitOpen) {
+      console.error(`  ✗ arXiv [${categoria}]: omitida, disyuntor abierto por 429 sostenido`);
+      continue;
+    }
     let entries;
     try {
       entries = await fetchArxivForCategory(categoria, year, month);
@@ -599,7 +737,7 @@ async function fetchArxiv(year, month, refDate) {
         resumen: truncate(e.summary),
         autores: e.authors,
         categorias,
-        subcategorias: subcategoriasFromArxiv(categorias, e.categoryTags),
+        subcategorias: subcategoriasFromArxiv(categorias, e.primaryCategory, e.categoryTags),
         fecha: e.published,
         fuente: 'arXiv',
         url: e.url,

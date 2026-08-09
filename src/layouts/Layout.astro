@@ -1,0 +1,39 @@
+---
+import "../styles/global.css";
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const {
+  title = "Cheeking — Ciencia, sin ruido",
+  description = "Agregador abierto de artículos científicos y noticias, sin ruido.",
+} = Astro.props;
+---
+
+<html lang="es" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="icon" type="image/svg+xml" href={`${import.meta.env.BASE_URL}favicon.svg`} />
+    <link rel="icon" href={`${import.meta.env.BASE_URL}favicon.ico`} />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="generator" content={Astro.generator} />
+    <meta name="description" content={description} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={`${import.meta.env.BASE_URL}logo.svg`} />
+    <title>{title}</title>
+    <script is:inline>
+      // Bloqueante y antes de pintar: evita el flash del tema por defecto
+      // (oscuro, ver CLAUDE.md § Diseño) cuando el usuario ya eligió claro.
+      try {
+        const saved = localStorage.getItem("cheeking-theme");
+        if (saved === "light") document.documentElement.setAttribute("data-theme", "light");
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <slot />
+  </body>
+</html>
