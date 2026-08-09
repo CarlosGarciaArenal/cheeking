@@ -15,6 +15,24 @@ noticias, con filtros por categoría y fecha. Se actualiza sola cada mes.
 informatica, matematicas, fisica, biologia, quimica, astronomia,
 ciencia-datos, neurociencia, ciencias-tierra
 
+## Subcategorías
+El campo `subcategorias[]` es genérico: cualquier categoría puede tenerlas.
+Por ahora solo `informatica` las define; matemáticas y física se añadirán
+después reutilizando el mismo mecanismo (arXiv math.* y physics.*).
+
+Un ítem puede tener varias subcategorías (un paper de visión + IA es normal).
+Un ítem puede tener cero: es preferible dejarlo sin subcategoría a asignarle
+una equivocada. Los filtros deben incluir siempre los ítems sin asignar
+cuando no hay subcategoría seleccionada.
+
+Asignación por fuente, en orden de confianza:
+1. arXiv: mapeo directo desde categoría primaria + cross-lists. Alta confianza.
+2. OpenAlex: mapeo desde `topics`/`concepts`. Confianza media.
+3. Otras fuentes: palabras clave sobre título y resumen, solo si hay
+   coincidencia clara. Ante la duda, sin subcategoría.
+
+El cap de 150 ítems/mes sigue siendo por categoría, no por subcategoría.
+
 ## Fuentes (todas sin API key)
 - arXiv API: http://export.arxiv.org/api/query  (máx 1 req/3s, respetar)
 - OpenAlex: https://api.openalex.org/works  (añadir ?mailto= para polite pool)

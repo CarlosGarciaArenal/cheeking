@@ -2,7 +2,7 @@
 /**
  * scripts/fetch.mjs — script de ingesta de Cheeking.
  *
- * Consulta arXiv, OpenAlex, bioRxiv, Europe PMC y RSS de noticias para un mes
+ * Consulta arXiv, OpenAlex, bioRxiv, medRxiv, Europe PMC y RSS de noticias para un mes
  * dado, normaliza todo al modelo Item, deduplica, mapea categorías nativas a
  * las 9 categorías fijas del proyecto, calcula un score de relevancia y
  * escribe:
@@ -22,6 +22,7 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { subcategoriasFromArxiv, subcategoriasFromOpenAlex, subcategoriasFromKeywords } from './taxonomy.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -241,6 +242,63 @@ const BIORXIV_CATEGORY_MAP = {
   genetics_genomics: ['biologia'],
 };
 
+// medRxiv: categoría propia -> una o más de nuestras 9 categorías. A
+// diferencia de bioRxiv, cualquier categoría no listada cae por defecto en
+// "biologia" (todo el contenido de medRxiv es biomédico).
+const MEDRXIV_CATEGORY_MAP = {
+  'addiction medicine': ['biologia', 'neurociencia'],
+  allergy: ['biologia'],
+  anesthesia: ['biologia'],
+  'cardiovascular medicine': ['biologia'],
+  dentistry: ['biologia'],
+  'dentistry and oral medicine': ['biologia'],
+  dermatology: ['biologia'],
+  'emergency medicine': ['biologia'],
+  endocrinology: ['biologia'],
+  'endocrinology (including diabetes mellitus and metabolic disease)': ['biologia'],
+  epidemiology: ['biologia', 'ciencia-datos'],
+  'forensic medicine': ['biologia'],
+  gastroenterology: ['biologia'],
+  'genetic and genomic medicine': ['biologia'],
+  'geriatric medicine': ['biologia'],
+  'health economics': ['ciencia-datos', 'biologia'],
+  'health informatics': ['informatica', 'ciencia-datos'],
+  'health policy': ['biologia'],
+  hematology: ['biologia'],
+  'hiv/aids': ['biologia'],
+  'infectious diseases': ['biologia'],
+  'infectious diseases (except hiv/aids)': ['biologia'],
+  'intensive care and critical care medicine': ['biologia'],
+  'medical education': ['biologia'],
+  'medical ethics': ['biologia'],
+  nephrology: ['biologia'],
+  neurology: ['neurociencia'],
+  nursing: ['biologia'],
+  nutrition: ['biologia'],
+  'obstetrics and gynecology': ['biologia'],
+  'occupational and environmental health': ['biologia', 'ciencias-tierra'],
+  oncology: ['biologia'],
+  ophthalmology: ['biologia'],
+  orthopedics: ['biologia'],
+  otolaryngology: ['biologia'],
+  'pain medicine': ['biologia', 'neurociencia'],
+  'palliative medicine': ['biologia'],
+  pathology: ['biologia'],
+  pediatrics: ['biologia'],
+  'primary care research': ['biologia'],
+  'psychiatry and clinical psychology': ['neurociencia', 'biologia'],
+  'public and global health': ['biologia'],
+  'radiology and imaging': ['biologia', 'ciencia-datos'],
+  'rehabilitation medicine and physical therapy': ['biologia'],
+  'respiratory medicine': ['biologia'],
+  rheumatology: ['biologia'],
+  'sexual and reproductive health': ['biologia'],
+  'sports medicine': ['biologia'],
+  surgery: ['biologia'],
+  toxicology: ['biologia', 'quimica'],
+  urology: ['biologia'],
+};
+
 // Términos de búsqueda para OpenAlex / Europe PMC por cada categoría propia.
 const SEARCH_TERMS = {
   informatica: 'computer science',
@@ -286,6 +344,7 @@ const SOURCE_PRESTIGE = {
   arXiv: 0.55,
   OpenAlex: 0.7,
   bioRxiv: 0.5,
+  medRxiv: 0.5,
   'Europe PMC': 0.75,
   'Quanta Magazine': 0.85,
   'Phys.org': 0.55,
@@ -293,7 +352,13 @@ const SOURCE_PRESTIGE = {
   'Nature News': 0.95,
 };
 
-const SCORE_WEIGHTS = { citas: 0.4, prestigio: 0.25, crossList: 0.2, recencia: 0.15 };
+// Con el peso de citas original (0.4), bioRxiv/medRxiv (preprints sin citas
+// por definición: acaban de publicarse) nunca superaban ~28 puntos frente a
+// los ~45-50 de arXiv/OpenAlex, así que quedaban invisibles en el cap por
+// categoría pese a tener miles de candidatos. Se baja el peso de citas y se
+// sube prestigio+recencia para que un preprint reciente de fuente razonable
+// pueda competir de verdad, sin dejar de premiar el contenido ya citado.
+const SCORE_WEIGHTS = { citas: 0.25, prestigio: 0.3, crossList: 0.2, recencia: 0.25 };
 
 function clamp01(x) {
   return Math.max(0, Math.min(1, x));
@@ -330,6 +395,52 @@ async function fetchText(url, options = {}) {
   const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, ...options });
   if (!res.ok) throw new Error(`HTTP ${res.status} en ${url}`);
   return res.text();
+}
+
+/**
+ * fetch con timeout explícito por petición y reintentos con backoff
+ * exponencial. Usado por las fuentes propensas a timeouts/HTTP 429
+ * intermitentes bajo paginación intensiva (arXiv, bioRxiv, medRxiv), para
+ * que un fallo puntual no tire toda la consulta.
+ */
+async function fetchWithRetry(url, { as = 'text', maxAttempts = 3, timeoutMs = 20_000, baseDelayMs = 1000 } = {}) {
+  let lastErr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': USER_AGENT, ...(as === 'json' ? { Accept: 'application/json' } : {}) },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status} en ${url}`);
+        err.status = res.status;
+        err.retryAfterMs = res.headers.get('retry-after') ? Number(res.headers.get('retry-after')) * 1000 : null;
+        throw err;
+      }
+      return as === 'json' ? await res.json() : await res.text();
+    } catch (err) {
+      lastErr = err.name === 'AbortError' ? new Error(`timeout tras ${timeoutMs}ms en ${url}`) : err;
+      if (attempt < maxAttempts) {
+        // Si el servidor indica Retry-After (típico en 429), lo respetamos en
+        // vez del backoff exponencial por defecto.
+        const delay = lastErr.retryAfterMs ?? baseDelayMs * 2 ** (attempt - 1) + Math.floor(Math.random() * 250);
+        await sleep(delay);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error(`${url} falló tras ${maxAttempts} intentos: ${lastErr.message}`);
+}
+
+async function fetchTextRetry(url, opts) {
+  return fetchWithRetry(url, { ...opts, as: 'text' });
+}
+
+async function fetchJsonRetry(url, opts) {
+  return fetchWithRetry(url, { ...opts, as: 'json' });
 }
 
 /** Envuelve la ingesta de una fuente para que nunca rompa el resto del script. */
@@ -394,8 +505,10 @@ async function arxivRequest(params) {
   if (waitMs > 0) await sleep(waitMs);
   lastArxivRequest = Date.now();
   const url = `${ARXIV_BASE}?${params.toString()}`;
-  const xml = await fetchText(url);
-  return xml;
+  // arXiv devuelve 429 con cierta frecuencia bajo ráfagas de tráfico ajenas;
+  // 3 intentos con backoff exponencial evitan perder el mes entero por un
+  // fallo puntual de una sola categoría.
+  return fetchTextRetry(url, { maxAttempts: 3, timeoutMs: 20_000 });
 }
 
 function parseArxivEntries(xml) {
@@ -432,7 +545,15 @@ async function fetchArxivForCategory(categoria, year, month) {
 async function fetchArxiv(year, month, refDate) {
   const seen = new Map();
   for (const categoria of CATEGORIES) {
-    const entries = await fetchArxivForCategory(categoria, year, month);
+    let entries;
+    try {
+      entries = await fetchArxivForCategory(categoria, year, month);
+    } catch (err) {
+      // Un fallo en una categoría no debe tirar las 8 restantes: se registra
+      // y se sigue, igual que en OpenAlex/Europe PMC.
+      console.error(`  ✗ arXiv [${categoria}]: ${err.message}`);
+      continue;
+    }
     for (const e of entries) {
       if (seen.has(e.arxivId)) continue;
       const categorias = [...mapArxivCategories(e.categoryTags)];
@@ -444,6 +565,7 @@ async function fetchArxiv(year, month, refDate) {
         resumen: truncate(e.summary),
         autores: e.authors,
         categorias,
+        subcategorias: subcategoriasFromArxiv(categorias, e.categoryTags),
         fecha: e.published,
         fuente: 'arXiv',
         url: e.url,
@@ -489,7 +611,7 @@ async function fetchOpenAlexForCategory(categoria, year, month) {
     'select',
     'id,doi,title,type,publication_date,authorships,cited_by_count,concepts,abstract_inverted_index,primary_location,open_access'
   );
-  const data = await fetchJson(url.toString());
+  const data = await fetchJsonRetry(url.toString(), { maxAttempts: 3, timeoutMs: 20_000, baseDelayMs: 1500 });
   return data.results || [];
 }
 
@@ -503,7 +625,7 @@ async function fetchOpenAlex(year, month, refDate) {
       console.error(`  ✗ OpenAlex [${categoria}]: ${err.message}`);
       continue;
     }
-    await sleep(150);
+    await sleep(1000);
     for (const w of results) {
       if (!OPENALEX_ARTICLE_TYPES.has(w.type)) continue;
       // Exigir que la ubicación primaria sea una revista real descarta
@@ -512,8 +634,19 @@ async function fetchOpenAlex(year, month, refDate) {
       if (w.primary_location?.source?.type !== 'journal') continue;
       const doi = w.doi ? normalizeDoi(w.doi) : null;
       const key = doi || w.id;
+      // Para subcategorías, un filtro más permisivo que el de categorías:
+      // conceptos específicos (p. ej. "Robot", "Cryptography") suelen caer
+      // en level 2, y aquí un falso positivo pesa menos que a nivel de
+      // categoría (confianza media, explícitamente asumida en CLAUDE.md).
+      const subcatConceptNames = (w.concepts || [])
+        .filter((c) => c.level <= 2 && c.score >= 0.45)
+        .map((c) => c.display_name);
       if (seen.has(key)) {
-        seen.get(key).categorias = [...new Set([...seen.get(key).categorias, categoria])];
+        const existing = seen.get(key);
+        existing.categorias = [...new Set([...existing.categorias, categoria])];
+        existing.subcategorias = [
+          ...new Set([...existing.subcategorias, ...subcategoriasFromOpenAlex(existing.categorias, subcatConceptNames)]),
+        ];
         continue;
       }
       const abstract = truncate(reconstructAbstract(w.abstract_inverted_index));
@@ -537,6 +670,7 @@ async function fetchOpenAlex(year, month, refDate) {
         resumen: abstract,
         autores: (w.authorships || []).map((a) => a.author?.display_name).filter(Boolean),
         categorias,
+        subcategorias: subcategoriasFromOpenAlex(categorias, subcatConceptNames),
         fecha: w.publication_date,
         fuente: 'OpenAlex',
         url: w.primary_location?.landing_page_url || w.id,
@@ -551,54 +685,122 @@ async function fetchOpenAlex(year, month, refDate) {
 }
 
 // ---------------------------------------------------------------------------
-// bioRxiv
+// bioRxiv / medRxiv (mismo endpoint, mismo formato de respuesta)
 // ---------------------------------------------------------------------------
 
-const BIORXIV_MAX_PAGES = 300;
+// Tope de seguridad para no entrar en bucle infinito si la API devolviera un
+// `total` inconsistente. En la práctica ningún mes real se acerca a esto
+// (300 páginas ya cubrían de sobra un mes completo de bioRxiv); esto solo
+// evita un fetch descontrolado, no limita la cobertura real.
+const RXIV_MAX_PAGES = 3000;
 
-async function fetchBioRxiv(year, month, refDate) {
+const RXIV_LICENSE_MAP = {
+  cc_by: 'CC BY',
+  cc_by_nc: 'CC BY-NC',
+  cc_by_nd: 'CC BY-ND',
+  cc_by_nc_nd: 'CC BY-NC-ND',
+  cc0: 'CC0',
+  cc_no: 'Todos los derechos reservados',
+};
+
+const RXIV_CONCURRENCY = 25;
+
+/**
+ * Pagina por cursor hasta agotar el `total` reportado por la API (o el tope
+ * de seguridad). La primera página revela `count` (tamaño de página) y
+ * `total`, con lo que el resto de cursores son predecibles de antemano: se
+ * piden en paralelo (con límite de concurrencia) en vez de uno a uno, porque
+ * la API de bioRxiv/medRxiv puede tardar varios segundos por petición y no
+ * publica un límite de tasa que desaconseje la concurrencia moderada.
+ */
+async function fetchRxivCollection(server, from, to) {
+  const baseUrl = `https://api.biorxiv.org/details/${server}/${from}/${to}`;
+  const first = await fetchJsonRetry(`${baseUrl}/0`, { maxAttempts: 3, timeoutMs: 20_000 });
+  const results = [...(first.collection || [])];
+  const count = first.messages?.[0]?.count ?? results.length;
+  const total = Number(first.messages?.[0]?.total ?? 0);
+  if (count === 0 || count >= total) return results;
+
+  const cursors = [];
+  for (let cursor = count; cursor < total && cursors.length < RXIV_MAX_PAGES; cursor += count) {
+    cursors.push(cursor);
+  }
+  const totalBatches = Math.ceil(cursors.length / RXIV_CONCURRENCY);
+
+  for (let i = 0; i < cursors.length; i += RXIV_CONCURRENCY) {
+    const batch = cursors.slice(i, i + RXIV_CONCURRENCY);
+    const pages = await Promise.all(
+      batch.map((cursor) =>
+        fetchJsonRetry(`${baseUrl}/${cursor}`, { maxAttempts: 3, timeoutMs: 20_000 }).catch((err) => {
+          console.error(`  ✗ ${server} cursor=${cursor}: ${err.message}`);
+          return null;
+        })
+      )
+    );
+    for (const data of pages) {
+      if (data?.collection) results.push(...data.collection);
+    }
+    console.log(`    ${server}: lote ${i / RXIV_CONCURRENCY + 1}/${totalBatches} (${results.length}/${total} ítems)`);
+  }
+  return results;
+}
+
+async function fetchRxivFamily(server, fuente, categoryMap, defaultCategorias, year, month, refDate) {
   const last = lastDayOfMonth(year, month);
   const from = `${year}-${String(month).padStart(2, '0')}-01`;
   const to = `${year}-${String(month).padStart(2, '0')}-${String(last).padStart(2, '0')}`;
-  const results = [];
-  let cursor = 0;
-  for (let page = 0; page < BIORXIV_MAX_PAGES; page++) {
-    const url = `https://api.biorxiv.org/details/biorxiv/${from}/${to}/${cursor}`;
-    const data = await fetchJson(url);
-    const collection = data.collection || [];
-    results.push(...collection);
-    const count = data.messages?.[0]?.count ?? collection.length;
-    const total = Number(data.messages?.[0]?.total ?? 0);
-    if (count === 0 || cursor + count >= total) break;
-    cursor += count;
-    await sleep(120);
-  }
+  const results = await fetchRxivCollection(server, from, to);
 
   const seen = new Map();
   for (const p of results) {
     const doi = p.doi ? normalizeDoi(p.doi) : null;
     const key = doi || `${p.title}-${p.date}`;
     if (seen.has(key)) continue;
-    const mapped = BIORXIV_CATEGORY_MAP[p.category?.toLowerCase()] || [];
-    const categorias = mapped.length ? mapped : [...categorizeByKeywords(`${p.title} ${p.abstract}`)];
+    const mapped = categoryMap[p.category?.toLowerCase()] || [];
+    const extra = [...categorizeByKeywords(`${p.title} ${p.abstract}`)];
+    const categorias = [...new Set([...(mapped.length ? mapped : defaultCategorias(extra)), ...extra])];
     if (categorias.length === 0) continue;
-    const licenseMap = { cc_by: 'CC BY', cc_by_nc: 'CC BY-NC', cc_by_nd: 'CC BY-ND', cc_by_nc_nd: 'CC BY-NC-ND', cc0: 'CC0', cc_no: 'Todos los derechos reservados' };
     seen.set(key, {
-      id: slugId('biorxiv', key),
+      id: slugId(fuente.toLowerCase(), key),
       tipo: 'paper',
       titulo: decodeEntities(p.title),
       resumen: truncate(decodeEntities(p.abstract || '')),
       autores: (p.authors || '').split(';').map((a) => a.trim()).filter(Boolean),
       categorias,
+      subcategorias: subcategoriasFromKeywords(categorias, `${p.title} ${p.abstract || ''}`),
       fecha: p.date,
-      fuente: 'bioRxiv',
+      fuente,
       url: `https://doi.org/${p.doi}`,
       doi: doi || undefined,
-      licencia: licenseMap[p.license] || p.license || 'Ver fuente original',
-      score: computeScore({ fuente: 'bioRxiv', fecha: p.date, refDate }),
+      licencia: RXIV_LICENSE_MAP[p.license] || p.license || 'Ver fuente original',
+      score: computeScore({ fuente, fecha: p.date, refDate }),
     });
   }
   return [...seen.values()];
+}
+
+async function fetchBioRxiv(year, month, refDate) {
+  return fetchRxivFamily(
+    'biorxiv',
+    'bioRxiv',
+    BIORXIV_CATEGORY_MAP,
+    (extra) => extra, // categoría bioRxiv sin mapear y sin match por palabras clave: se descarta (fuera de alcance)
+    year,
+    month,
+    refDate
+  );
+}
+
+async function fetchMedRxiv(year, month, refDate) {
+  return fetchRxivFamily(
+    'medrxiv',
+    'medRxiv',
+    MEDRXIV_CATEGORY_MAP,
+    () => ['biologia'], // medRxiv es 100% biomédico: categoría sin mapear -> biologia por defecto
+    year,
+    month,
+    refDate
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -618,7 +820,7 @@ async function fetchEuropePmcForCategory(categoria, year, month) {
   url.searchParams.set('pageSize', '100');
   url.searchParams.set('resultType', 'core');
   url.searchParams.set('sort', 'CITED desc');
-  const data = await fetchJson(url.toString());
+  const data = await fetchJsonRetry(url.toString(), { maxAttempts: 3, timeoutMs: 20_000 });
   return data.resultList?.result || [];
 }
 
@@ -632,7 +834,7 @@ async function fetchEuropePmc(year, month, refDate) {
       console.error(`  ✗ Europe PMC [${categoria}]: ${err.message}`);
       continue;
     }
-    await sleep(200);
+    await sleep(300);
     for (const r of results) {
       if (!r.abstractText) continue;
       const doi = r.doi ? normalizeDoi(r.doi) : null;
@@ -652,6 +854,7 @@ async function fetchEuropePmc(year, month, refDate) {
         resumen: truncate(decodeEntities(stripHtml(r.abstractText))),
         autores,
         categorias,
+        subcategorias: subcategoriasFromKeywords(categorias, `${r.title} ${r.abstractText}`),
         fecha,
         fuente: 'Europe PMC',
         url: doi ? `https://doi.org/${doi}` : `https://europepmc.org/article/${r.source}/${r.id}`,
@@ -710,6 +913,7 @@ async function fetchRssFeed(fuente, url, year, month, refDate) {
       resumen: description,
       autores: [],
       categorias,
+      subcategorias: subcategoriasFromKeywords(categorias, `${e.title} ${description}`),
       fecha: fecha.toISOString(),
       fuente,
       url: e.link,
@@ -749,11 +953,12 @@ function dedupeItems(items) {
     const existingKey = (doiKey && byDoi.get(doiKey)) ?? byTitle.get(titleKey);
     if (existingKey !== undefined) {
       const existing = out[existingKey];
-      // Nos quedamos con el de mayor score, mezclando categorías.
+      // Nos quedamos con el de mayor score, mezclando categorías y subcategorías.
       existing.categorias = [...new Set([...existing.categorias, ...item.categorias])];
+      existing.subcategorias = [...new Set([...existing.subcategorias, ...item.subcategorias])];
       if (item.score > existing.score) {
         const idx = existingKey;
-        out[idx] = { ...item, categorias: existing.categorias };
+        out[idx] = { ...item, categorias: existing.categorias, subcategorias: existing.subcategorias };
       }
       continue;
     }
@@ -789,7 +994,11 @@ function capByCategory(items) {
   for (const item of items) {
     const prunedCategorias = CATEGORIES.filter((c) => topIdsByCategory.get(c).has(item.id));
     if (prunedCategorias.length === 0) continue;
-    result.push({ ...item, categorias: prunedCategorias });
+    // Las subcategorías son actualmente solo de informatica: si esa
+    // categoría no sobrevive el cap para este ítem, sus subcategorías dejan
+    // de tener categoría a la que pertenecer.
+    const subcategorias = prunedCategorias.includes('informatica') ? item.subcategorias : [];
+    result.push({ ...item, categorias: prunedCategorias, subcategorias });
   }
   return result.sort((a, b) => b.score - a.score);
 }
@@ -875,13 +1084,16 @@ async function ingestMonth(monthArg) {
   console.log('→ bioRxiv…');
   const bioRxivItems = await runSource('bioRxiv', stats, () => fetchBioRxiv(year, month, refDate));
 
+  console.log('→ medRxiv…');
+  const medRxivItems = await runSource('medRxiv', stats, () => fetchMedRxiv(year, month, refDate));
+
   console.log('→ Europe PMC…');
   const europePmcItems = await runSource('Europe PMC', stats, () => fetchEuropePmc(year, month, refDate));
 
   console.log('→ RSS de noticias…');
   const newsItems = await runSource('RSS noticias', stats, () => fetchNews(year, month, refDate));
 
-  const all = [...arxivItems, ...openAlexItems, ...bioRxivItems, ...europePmcItems, ...newsItems];
+  const all = [...arxivItems, ...openAlexItems, ...bioRxivItems, ...medRxivItems, ...europePmcItems, ...newsItems];
   const deduped = dedupeItems(all);
   const capped = capByCategory(deduped);
 

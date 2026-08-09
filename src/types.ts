@@ -22,6 +22,8 @@ export interface Item {
   resumen: string;
   autores: string[];
   categorias: Categoria[];
+  /** Genérico: por ahora solo `informatica` las define (ver CLAUDE.md). Puede estar vacío. */
+  subcategorias: string[];
   /** ISO 8601 */
   fecha: string;
   fuente: string;
