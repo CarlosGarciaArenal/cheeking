@@ -3,17 +3,17 @@
  * "Subcategorías" de CLAUDE.md).
  *
  * Solo `informatica` está poblada por ahora. Para añadir matemáticas o
- * física más adelante basta con añadir su entrada a los tres mapas de abajo
- * (SUBCATEGORIES, ARXIV_SUBCATEGORY_MAP, OPENALEX_SUBCATEGORY_MAP,
- * KEYWORD_SUBCATEGORY_MAP) — scripts/fetch.mjs no necesita cambios porque
- * las funciones de asignación son genéricas por categoría.
+ * física más adelante basta con añadir su entrada a los mapas de abajo
+ * (SUBCATEGORIES, ARXIV_SUBCATEGORY_MAP, ARXIV_COMPOUND_RULES,
+ * OPENALEX_SUBCATEGORY_MAP, KEYWORD_SUBCATEGORY_MAP) — scripts/fetch.mjs no
+ * necesita cambios porque las funciones de asignación son genéricas por
+ * categoría.
  */
 
 /** Subcategorías válidas por categoría (para referencia/validación). */
 export const SUBCATEGORIES = {
   informatica: [
-    'inteligencia-artificial',
-    'aprendizaje-automatico',
+    'ia-y-aprendizaje-automatico',
     'vision-por-computador',
     'procesamiento-lenguaje-natural',
     'robotica',
@@ -24,18 +24,25 @@ export const SUBCATEGORIES = {
     'algoritmos-y-complejidad',
     'interaccion-persona-ordenador',
     'graficos-y-multimedia',
+    'computacion-cuantica',
+    'informatica-y-sociedad',
   ],
 };
 
 // Nivel de confianza 1 (alto): arXiv, categoría primaria + cross-lists.
 // Clave = código de categoría arXiv tal cual aparece en <category term="...">.
+//
+// inteligencia-artificial y aprendizaje-automatico se fusionaron en una sola
+// subcategoría (ia-y-aprendizaje-automatico): en la práctica se solapan casi
+// por completo y como filtros separados no aportaban distinción real.
 export const ARXIV_SUBCATEGORY_MAP = {
   informatica: {
-    'cs.AI': 'inteligencia-artificial',
-    'cs.MA': 'inteligencia-artificial',
-    'cs.LG': 'aprendizaje-automatico',
-    'cs.NE': 'aprendizaje-automatico',
-    'cs.IR': 'aprendizaje-automatico',
+    'cs.AI': 'ia-y-aprendizaje-automatico',
+    'cs.MA': 'ia-y-aprendizaje-automatico',
+    'cs.LG': 'ia-y-aprendizaje-automatico',
+    'cs.NE': 'ia-y-aprendizaje-automatico',
+    'stat.ML': 'ia-y-aprendizaje-automatico',
+    'cs.IR': 'ia-y-aprendizaje-automatico',
     'cs.CV': 'vision-por-computador',
     'cs.CL': 'procesamiento-lenguaje-natural',
     'cs.RO': 'robotica',
@@ -53,17 +60,36 @@ export const ARXIV_SUBCATEGORY_MAP = {
     'cs.HC': 'interaccion-persona-ordenador',
     'cs.GR': 'graficos-y-multimedia',
     'cs.MM': 'graficos-y-multimedia',
+    'cs.CY': 'informatica-y-sociedad',
+    'cs.SI': 'informatica-y-sociedad',
+    'cs.DL': 'informatica-y-sociedad',
   },
 };
 
+// Reglas que dependen de la combinación de códigos (no de uno solo). arXiv
+// no tiene un código "cs.QC": la computación cuántica desde el lado de
+// informática se publica como cs.ET (Emerging Technologies, categoría muy
+// genérica) con cross-list a quant-ph. Exigir ambos evita que cualquier
+// paper de "tecnología emergente" no cuántica caiga aquí.
+export const ARXIV_COMPOUND_RULES = {
+  informatica: [
+    {
+      subcategoria: 'computacion-cuantica',
+      test: (codes) => codes.includes('cs.ET') && codes.some((c) => c.startsWith('quant-ph')),
+    },
+  ],
+};
+
 // Nivel de confianza 2 (medio): OpenAlex, topics/concepts.
-// Clave = display_name del concept en minúsculas.
+// Clave = display_name del concept en minúsculas. Los conceptos de
+// computación cuántica/informática y sociedad suelen caer en level 3-4
+// (específicos): el filtro de nivel se aplica en fetch.mjs, no aquí.
 export const OPENALEX_SUBCATEGORY_MAP = {
   informatica: {
-    'artificial intelligence': 'inteligencia-artificial',
-    'machine learning': 'aprendizaje-automatico',
-    'deep learning': 'aprendizaje-automatico',
-    'artificial neural network': 'aprendizaje-automatico',
+    'artificial intelligence': 'ia-y-aprendizaje-automatico',
+    'machine learning': 'ia-y-aprendizaje-automatico',
+    'deep learning': 'ia-y-aprendizaje-automatico',
+    'artificial neural network': 'ia-y-aprendizaje-automatico',
     'computer vision': 'vision-por-computador',
     'image processing': 'vision-por-computador',
     'pattern recognition (psychology)': 'vision-por-computador',
@@ -83,6 +109,14 @@ export const OPENALEX_SUBCATEGORY_MAP = {
     'human–computer interaction': 'interaccion-persona-ordenador',
     'computer graphics (images)': 'graficos-y-multimedia',
     multimedia: 'graficos-y-multimedia',
+    'quantum computer': 'computacion-cuantica',
+    'quantum algorithm': 'computacion-cuantica',
+    'quantum information': 'computacion-cuantica',
+    'superconducting quantum computing': 'computacion-cuantica',
+    'quantum error correction': 'computacion-cuantica',
+    'digital library': 'informatica-y-sociedad',
+    'computer ethics': 'informatica-y-sociedad',
+    'social media': 'informatica-y-sociedad',
   },
 };
 
@@ -90,8 +124,14 @@ export const OPENALEX_SUBCATEGORY_MAP = {
 // sobre título+resumen. Solo términos inequívocos; ante la duda, se omite.
 export const KEYWORD_SUBCATEGORY_MAP = {
   informatica: {
-    'inteligencia-artificial': ['artificial intelligence', 'generative ai'],
-    'aprendizaje-automatico': ['machine learning', 'deep learning', 'neural network', 'large language model'],
+    'ia-y-aprendizaje-automatico': [
+      'artificial intelligence',
+      'generative ai',
+      'machine learning',
+      'deep learning',
+      'neural network',
+      'large language model',
+    ],
     'vision-por-computador': ['computer vision', 'image recognition', 'object detection', 'facial recognition'],
     'procesamiento-lenguaje-natural': ['natural language processing', 'language model', 'speech recognition'],
     robotica: ['robotic', 'autonomous robot', 'autonomous vehicle'],
@@ -102,6 +142,8 @@ export const KEYWORD_SUBCATEGORY_MAP = {
     'algoritmos-y-complejidad': ['computational complexity', 'quantum algorithm'],
     'interaccion-persona-ordenador': ['human-computer interaction', 'user interface design'],
     'graficos-y-multimedia': ['computer graphics', '3d rendering'],
+    'computacion-cuantica': ['quantum computing', 'quantum computer', 'quantum algorithm', 'quantum error correction'],
+    'informatica-y-sociedad': ['digital library', 'algorithmic bias', 'internet governance', 'social media platform'],
   },
 };
 
@@ -118,10 +160,17 @@ export function subcategoriasFromArxiv(categorias, codes) {
   const result = new Set();
   for (const categoria of categorias) {
     const map = ARXIV_SUBCATEGORY_MAP[categoria];
-    if (!map) continue;
-    for (const rawCode of codes) {
-      const sub = map[normalizeArxivCode(rawCode)];
-      if (sub) result.add(sub);
+    if (map) {
+      for (const rawCode of codes) {
+        const sub = map[normalizeArxivCode(rawCode)];
+        if (sub) result.add(sub);
+      }
+    }
+    const rules = ARXIV_COMPOUND_RULES[categoria];
+    if (rules) {
+      for (const rule of rules) {
+        if (rule.test(codes)) result.add(rule.subcategoria);
+      }
     }
   }
   return [...result];

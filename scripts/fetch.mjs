@@ -22,7 +22,12 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { subcategoriasFromArxiv, subcategoriasFromOpenAlex, subcategoriasFromKeywords } from './taxonomy.mjs';
+import {
+  SUBCATEGORIES,
+  subcategoriasFromArxiv,
+  subcategoriasFromOpenAlex,
+  subcategoriasFromKeywords,
+} from './taxonomy.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -152,11 +157,40 @@ const CATEGORY_KEYWORDS = {
   'ciencias-tierra': ['climate', 'earthquake', 'volcano', 'ocean', 'geolog', 'atmospher', 'glacier', 'tectonic', 'weather', 'soil', 'seismic'],
 };
 
-function categorizeByKeywords(text) {
+// Palabras clave de informatica mucho más restrictivas: solo frases
+// multi-palabra que casi nunca aparecen de pasada en un paper biomédico
+// (a diferencia de "computer", "processor" o "quantum computing", que sí
+// aparecen — p. ej. "computed tomography", "quantum sensors" en física de
+// partículas). Se usan en fuentes con fuerte sesgo biomédico (Europe PMC)
+// para que informatica solo se asigne ante coincidencia muy clara.
+const INFORMATICA_KEYWORDS_STRICT = [
+  'computer science',
+  'software engineering',
+  'programming language',
+  'cybersecurity',
+  'cyberattack',
+  'ransomware',
+  'operating system',
+  'computer architecture',
+  'distributed computing',
+  'computer network',
+  'database system',
+  'encryption algorithm',
+  'open-source software',
+  'source code repository',
+];
+
+/**
+ * `strictCategorias` fuerza, para esas categorías, usar
+ * INFORMATICA_KEYWORDS_STRICT (u otras listas estrictas futuras) en vez de
+ * CATEGORY_KEYWORDS. El resto de categorías se evalúan como siempre.
+ */
+function categorizeByKeywords(text, strictCategorias = new Set()) {
   const t = ` ${text.toLowerCase()} `;
   const found = new Set();
   for (const [cat, keywords] of Object.entries(CATEGORY_KEYWORDS)) {
-    if (keywords.some((k) => t.includes(k))) found.add(cat);
+    const activeKeywords = strictCategorias.has(cat) && cat === 'informatica' ? INFORMATICA_KEYWORDS_STRICT : keywords;
+    if (activeKeywords.some((k) => t.includes(k))) found.add(cat);
   }
   return found;
 }
@@ -635,11 +669,13 @@ async function fetchOpenAlex(year, month, refDate) {
       const doi = w.doi ? normalizeDoi(w.doi) : null;
       const key = doi || w.id;
       // Para subcategorías, un filtro más permisivo que el de categorías:
-      // conceptos específicos (p. ej. "Robot", "Cryptography") suelen caer
-      // en level 2, y aquí un falso positivo pesa menos que a nivel de
-      // categoría (confianza media, explícitamente asumida en CLAUDE.md).
+      // conceptos específicos (p. ej. "Quantum computer", "Digital library")
+      // suelen caer en level 3-4, y aquí un falso positivo pesa menos que a
+      // nivel de categoría (confianza media, explícitamente asumida en
+      // CLAUDE.md). Se compensa el nivel más permisivo con un score algo
+      // más exigente.
       const subcatConceptNames = (w.concepts || [])
-        .filter((c) => c.level <= 2 && c.score >= 0.45)
+        .filter((c) => c.level <= 4 && c.score >= 0.5)
         .map((c) => c.display_name);
       if (seen.has(key)) {
         const existing = seen.get(key);
@@ -844,7 +880,11 @@ async function fetchEuropePmc(year, month, refDate) {
         continue;
       }
       const fecha = r.firstPublicationDate || r.electronicPublicationDate || `${r.pubYear}-01-01`;
-      const extraCats = categorizeByKeywords(`${r.title} ${r.abstractText}`);
+      // Europe PMC es un índice biomédico: "computer", "processor" o incluso
+      // "quantum computing" aparecen de pasada en papers de física o
+      // imagenología que nada tienen que ver con informática. Se exige
+      // coincidencia estricta para esa categoría (ver INFORMATICA_KEYWORDS_STRICT).
+      const extraCats = categorizeByKeywords(`${r.title} ${r.abstractText}`, new Set(['informatica']));
       const categorias = [...new Set([categoria, ...extraCats])];
       const autores = (r.authorList?.author || []).map((a) => a.fullName).filter(Boolean);
       const item = {
@@ -973,8 +1013,47 @@ function dedupeItems(items) {
 }
 
 // ---------------------------------------------------------------------------
+// Diagnóstico: pool de candidatos por subcategoría antes del cap
+// ---------------------------------------------------------------------------
+
+/**
+ * Imprime, para cada categoría con subcategorías definidas, cuántos
+ * candidatos hay por subcategoría ANTES de aplicar capByCategory. Sirve para
+ * distinguir "esta subcategoría tiene pocos ítems porque el cap los corta"
+ * de "la ingesta solo encuentra esto". Genérico: funciona para cualquier
+ * categoría que en el futuro tenga entrada en SUBCATEGORIES.
+ */
+function logSubcategoryPools(items, mesKey) {
+  for (const categoria of Object.keys(SUBCATEGORIES)) {
+    const enCategoria = items.filter((it) => it.categorias.includes(categoria));
+    if (enCategoria.length === 0) continue;
+    const porSubcat = {};
+    let sinSubcat = 0;
+    for (const it of enCategoria) {
+      if (it.subcategorias.length === 0) {
+        sinSubcat++;
+      } else {
+        for (const s of it.subcategorias) porSubcat[s] = (porSubcat[s] || 0) + 1;
+      }
+    }
+    console.log(`\n  Pool pre-cap ${categoria} (${mesKey}): ${enCategoria.length} ítems candidatos`);
+    for (const sub of SUBCATEGORIES[categoria]) {
+      console.log(`    ${sub.padEnd(28)} ${porSubcat[sub] || 0}`);
+    }
+    console.log(`    ${'(sin subcategoría)'.padEnd(28)} ${sinSubcat}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Limitar a ~150 ítems por categoría y mes, ordenados por score
 // ---------------------------------------------------------------------------
+
+// En categorías con subcategorías definidas, cada subcategoría se reserva
+// hasta sus QUOTA_PER_SUBCATEGORIA mejores ítems por score antes de rellenar
+// el resto del cap con los mejores globales. Sin esto, subcategorías con
+// pool pequeño (p. ej. bases-de-datos) quedan aplastadas por las grandes
+// (p. ej. ia-y-aprendizaje-automatico) aunque tengan candidatos de sobra.
+const QUOTA_PER_SUBCATEGORIA = 8;
 
 function capByCategory(items) {
   // Para cada categoría, quedarnos solo con sus ~150 mejores ítems. Un ítem
@@ -983,10 +1062,30 @@ function capByCategory(items) {
   // top, para que el recuento por categoría nunca supere MAX_PER_CATEGORY.
   const topIdsByCategory = new Map();
   for (const categoria of CATEGORIES) {
-    const top = items
-      .filter((it) => it.categorias.includes(categoria))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, MAX_PER_CATEGORY);
+    const pool = items.filter((it) => it.categorias.includes(categoria));
+    const subcats = SUBCATEGORIES[categoria];
+    let top;
+    if (subcats && subcats.length > 0) {
+      const reservedIds = new Set();
+      const reserved = [];
+      for (const sub of subcats) {
+        const porSubcat = pool
+          .filter((it) => it.subcategorias.includes(sub) && !reservedIds.has(it.id))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, QUOTA_PER_SUBCATEGORIA);
+        for (const it of porSubcat) {
+          reservedIds.add(it.id);
+          reserved.push(it);
+        }
+      }
+      const relleno = pool
+        .filter((it) => !reservedIds.has(it.id))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, Math.max(0, MAX_PER_CATEGORY - reserved.length));
+      top = [...reserved, ...relleno].sort((a, b) => b.score - a.score).slice(0, MAX_PER_CATEGORY);
+    } else {
+      top = pool.sort((a, b) => b.score - a.score).slice(0, MAX_PER_CATEGORY);
+    }
     topIdsByCategory.set(categoria, new Set(top.map((it) => it.id)));
   }
 
@@ -1095,6 +1194,7 @@ async function ingestMonth(monthArg) {
 
   const all = [...arxivItems, ...openAlexItems, ...bioRxivItems, ...medRxivItems, ...europePmcItems, ...newsItems];
   const deduped = dedupeItems(all);
+  logSubcategoryPools(deduped, key);
   const capped = capByCategory(deduped);
 
   await mkdir(ITEMS_DIR, { recursive: true });
