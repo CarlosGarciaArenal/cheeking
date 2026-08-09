@@ -1,0 +1,81 @@
+name: Actualización mensual
+
+# El día 1 de cada mes a las 06:00 UTC ingesta el mes anterior (ya cerrado,
+# así que las fuentes tienen el mes completo indexado). workflow_dispatch
+# permite lanzarlo a mano — con un mes concreto para reingestar/rellenar
+# huecos, o vacío para repetir el cálculo automático del mes anterior.
+on:
+  schedule:
+    - cron: '0 6 1 * *'
+  workflow_dispatch:
+    inputs:
+      month:
+        description: 'Mes a ingestar (YYYY-MM). Vacío = mes anterior ya cerrado.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    # Ya nos colgó una hora un Retry-After de servidor de >10h sin este
+    # límite (ver scripts/fetch.mjs): con tope de 30s en el código no debería
+    # volver a pasar, pero este timeout es la red de seguridad si algo más
+    # se pone a esperar indefinidamente — evita quemar minutos de runner en
+    # silencio.
+    timeout-minutes: 30
+    outputs:
+      month: ${{ steps.month.outputs.month }}
+      committed: ${{ steps.commit.outputs.committed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Calcular mes a ingestar
+        id: month
+        run: |
+          if [ -n "${{ inputs.month }}" ]; then
+            MONTH="${{ inputs.month }}"
+          else
+            MONTH=$(date -u -d "$(date -u +%Y-%m-01) -1 month" +%Y-%m)
+          fi
+          echo "Mes objetivo: $MONTH"
+          echo "month=$MONTH" >> "$GITHUB_OUTPUT"
+
+      - name: Ingestar ${{ steps.month.outputs.month }}
+        run: node scripts/fetch.mjs "${{ steps.month.outputs.month }}"
+
+      - name: Verificación de cordura
+        run: node scripts/ci-sanity-check.mjs "${{ steps.month.outputs.month }}"
+
+      - name: Commit y push
+        id: commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add src/data
+          if git diff --cached --quiet; then
+            echo "Sin cambios que commitear (¿mes ya ingestado igual?)."
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+          else
+            git commit -m "Ingesta automática ${{ steps.month.outputs.month }}"
+            git push
+            echo "committed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: ingest
+    if: needs.ingest.outputs.committed == 'true'
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

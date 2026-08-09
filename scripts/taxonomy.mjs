@@ -55,7 +55,7 @@ export const ARXIV_SUBCATEGORY_MAP = {
     'cs.DC': 'hpc-y-computacion-paralela',
     'cs.PF': 'hpc-y-computacion-paralela',
     'cs.AR': 'arquitectura-y-hardware',
-    'eess.SY': 'arquitectura-y-hardware',
+    'cs.ET': 'arquitectura-y-hardware',
     'eess.SP': 'senales-y-electronica',
     'eess.IV': 'senales-y-electronica',
     'cs.DB': 'bases-de-datos',
@@ -95,6 +95,16 @@ export const ARXIV_COMPOUND_RULES = {
 // subcategorías de pool pequeño.
 export const ARXIV_DOMINANT_PRIMARY = {
   informatica: new Set(['cs.AI', 'cs.LG', 'cs.CV', 'cs.CL']),
+};
+
+// Los cross-lists solo asignan subcategoría si la primaria del paper
+// pertenece a uno de estos namespaces. Sin esto, un paper de matemáticas o
+// física puro (primaria math.CA, math.OC...) que cross-listea a cs.DC o
+// eess.SY se cuela en hpc-y-computacion-paralela o arquitectura-y-hardware
+// sin ser realmente un paper de informática — el cross-list ahí es
+// incidental (menciona la herramienta computacional, no es su aportación).
+export const ARXIV_CROSSLIST_NAMESPACES = {
+  informatica: [/^cs\./, /^eess\./],
 };
 
 // Nivel de confianza 2 (medio): OpenAlex, topics/concepts.
@@ -170,10 +180,12 @@ function normalizeArxivCode(code) {
 
 /**
  * Alta confianza: mapeo desde categoría primaria + cross-lists de arXiv, con
- * una salvedad: la primaria siempre asigna su subcategoría, pero los
- * cross-lists solo asignan la suya si la primaria del paper no está en
- * ARXIV_DOMINANT_PRIMARY para esa categoría (ver comentario ahí). `codes`
- * son los términos <category term="..."> tal cual (p. ej. ['cs.CV', 'cs.AI']).
+ * dos salvedades: la primaria siempre asigna su subcategoría, pero los
+ * cross-lists solo asignan la suya si (a) la primaria del paper pertenece a
+ * uno de los namespaces de ARXIV_CROSSLIST_NAMESPACES para esa categoría, y
+ * (b) esa primaria no está en ARXIV_DOMINANT_PRIMARY (ver comentarios ahí).
+ * `codes` son los términos <category term="..."> tal cual (p. ej.
+ * ['cs.CV', 'cs.AI']).
  */
 export function subcategoriasFromArxiv(categorias, primaryCode, codes) {
   const result = new Set();
@@ -185,7 +197,9 @@ export function subcategoriasFromArxiv(categorias, primaryCode, codes) {
       if (primarySub) result.add(primarySub);
 
       const dominant = ARXIV_DOMINANT_PRIMARY[categoria];
-      const crossListsAllowed = !primary || !dominant?.has(primary);
+      const namespaces = ARXIV_CROSSLIST_NAMESPACES[categoria];
+      const primaryInNamespace = primary != null && (!namespaces || namespaces.some((re) => re.test(primary)));
+      const crossListsAllowed = primaryInNamespace && !dominant?.has(primary);
       if (crossListsAllowed) {
         for (const rawCode of codes) {
           const code = normalizeArxivCode(rawCode);

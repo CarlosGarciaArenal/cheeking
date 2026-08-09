@@ -17,6 +17,9 @@ pnpm-debug.log*
 .env
 .env.production
 
+# resumen de ingesta para CI (efímero, se regenera en cada corrida)
+.ingest-summary.json
+
 # macOS-specific files
 .DS_Store
 

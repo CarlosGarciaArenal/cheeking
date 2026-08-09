@@ -789,12 +789,16 @@ async function fetchOpenAlexForCategory(categoria, year, month) {
 
 async function fetchOpenAlex(year, month, refDate) {
   const seen = new Map();
+  let failedCategories = 0;
+  let lastError = null;
   for (const categoria of CATEGORIES) {
     let results = [];
     try {
       results = await fetchOpenAlexForCategory(categoria, year, month);
     } catch (err) {
       console.error(`  ✗ OpenAlex [${categoria}]: ${err.message}`);
+      failedCategories++;
+      lastError = err;
       continue;
     }
     await sleep(1000);
@@ -854,6 +858,14 @@ async function fetchOpenAlex(year, month, refDate) {
       };
       seen.set(key, item);
     }
+  }
+  if (failedCategories === CATEGORIES.length) {
+    // Todas las categorías fallaron: esto es un fallo de la fuente, no un
+    // éxito con cero resultados. Si no se lanza aquí, runSource lo marca
+    // ok:true con 0 ítems y el chequeo de cordura en CI nunca se entera de
+    // que OpenAlex realmente cayó (mismo problema que ya se corrigió para
+    // el disyuntor de arXiv).
+    throw new Error(`las ${CATEGORIES.length} categorías fallaron; última: ${lastError?.message}`);
   }
   return [...seen.values()];
 }
@@ -1000,12 +1012,16 @@ async function fetchEuropePmcForCategory(categoria, year, month) {
 
 async function fetchEuropePmc(year, month, refDate) {
   const seen = new Map();
+  let failedCategories = 0;
+  let lastError = null;
   for (const categoria of CATEGORIES) {
     let results = [];
     try {
       results = await fetchEuropePmcForCategory(categoria, year, month);
     } catch (err) {
       console.error(`  ✗ Europe PMC [${categoria}]: ${err.message}`);
+      failedCategories++;
+      lastError = err;
       continue;
     }
     await sleep(300);
@@ -1042,6 +1058,9 @@ async function fetchEuropePmc(year, month, refDate) {
       };
       seen.set(key, item);
     }
+  }
+  if (failedCategories === CATEGORIES.length) {
+    throw new Error(`las ${CATEGORIES.length} categorías fallaron; última: ${lastError?.message}`);
   }
   return [...seen.values()];
 }
@@ -1104,13 +1123,24 @@ async function fetchRssFeed(fuente, url, year, month, refDate) {
 
 async function fetchNews(year, month, refDate) {
   const all = [];
+  let failedFeeds = 0;
+  let lastError = null;
   for (const feed of RSS_FEEDS) {
     try {
       const items = await fetchRssFeed(feed.fuente, feed.url, year, month, refDate);
       all.push(...items);
     } catch (err) {
       console.error(`  ✗ ${feed.fuente}: ${err.message}`);
+      failedFeeds++;
+      lastError = err;
     }
+  }
+  // Distinto de "0 ítems porque el mes es antiguo y los RSS no tienen
+  // histórico" (eso no pasa por el catch, es un resultado válido con pocas
+  // o ninguna entrada dentro del rango). Aquí solo contamos fallos reales
+  // de red/parseo de los 4 feeds.
+  if (failedFeeds === RSS_FEEDS.length) {
+    throw new Error(`los ${RSS_FEEDS.length} feeds fallaron; último: ${lastError?.message}`);
   }
   return all;
 }
@@ -1314,6 +1344,18 @@ async function ingestMonth(monthArg) {
 
   console.log('→ arXiv…');
   const arxivItems = await runSource('arXiv', stats, () => fetchArxiv(year, month, refDate));
+  if (arxivCircuitOpen) {
+    // El disyuntor se rindió a media ingesta: lo que se recogió antes de
+    // abrirse es parcial, no un éxito. Que cuente como fuente fallida para
+    // la verificación de cordura en CI (ver scripts/ci-sanity-check.mjs).
+    const arxivStat = stats.find((s) => s.fuente === 'arXiv');
+    if (arxivStat) {
+      arxivStat.ok = false;
+      arxivStat.error = arxivStat.error
+        ? `${arxivStat.error}; disyuntor abierto por 429 sostenido (cobertura parcial)`
+        : 'disyuntor abierto por 429 sostenido (cobertura parcial)';
+    }
+  }
 
   console.log('→ OpenAlex…');
   const openAlexItems = await runSource('OpenAlex', stats, () => fetchOpenAlex(year, month, refDate));
@@ -1345,7 +1387,12 @@ async function ingestMonth(monthArg) {
   };
   await writeFile(outPath, JSON.stringify(payload), 'utf8');
 
-  return { key, stats, crudos: all.length, dedupeados: deduped.length, final: capped.length };
+  const porCategoria = {};
+  for (const categoria of CATEGORIES) {
+    porCategoria[categoria] = capped.filter((it) => it.categorias.includes(categoria)).length;
+  }
+
+  return { key, stats, crudos: all.length, dedupeados: deduped.length, final: capped.length, porCategoria };
 }
 
 function printSummary(results) {
@@ -1357,6 +1404,27 @@ function printSummary(results) {
       console.log(`  ${s.fuente.padEnd(14)} ${String(s.normalizados).padStart(5)} ítems  [${estado}]`);
     }
   }
+}
+
+/**
+ * Resumen máquina-legible del run, para el chequeo de cordura y el resumen
+ * de job en CI (ver scripts/ci-sanity-check.mjs). No es dato del proyecto:
+ * se sobreescribe en cada ejecución y no se commitea (ver .gitignore).
+ */
+async function writeIngestSummary(results) {
+  const summaryPath = path.join(ROOT, '.ingest-summary.json');
+  const payload = {
+    generadoEn: new Date().toISOString(),
+    meses: results.map((r) => ({
+      mes: r.key,
+      crudos: r.crudos,
+      dedupeados: r.dedupeados,
+      final: r.final,
+      fuentes: r.stats.map((s) => ({ fuente: s.fuente, ok: s.ok, normalizados: s.normalizados, error: s.error })),
+      porCategoria: r.porCategoria,
+    })),
+  };
+  await writeFile(summaryPath, JSON.stringify(payload, null, 2), 'utf8');
 }
 
 async function main() {
@@ -1375,6 +1443,7 @@ async function main() {
   console.log(`\n→ index.json actualizado: ${index.total} ítems en ${index.meses.length} meses.`);
 
   printSummary(results);
+  await writeIngestSummary(results);
 }
 
 main().catch((err) => {
