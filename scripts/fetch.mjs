@@ -49,6 +49,7 @@ const CATEGORIES = [
 const MAX_PER_CATEGORY = 150;
 const MONTHS_TO_KEEP = 18;
 const RESUMEN_MAX_CHARS = 1200;
+const SNIPPET_MAX_CHARS = 140;
 const OPENALEX_MAILTO = process.env.OPENALEX_MAILTO || 'cgarciaarenal@gmail.com';
 // Tipos de OpenAlex que cuentan como "artículo" real; excluye software, datasets,
 // paratext (portadas/índices de revista), grants, peer-reviews, etc.
@@ -1295,7 +1296,9 @@ async function rebuildIndex(currentYear, currentMonth) {
     const raw = JSON.parse(await readFile(path.join(ITEMS_DIR, file), 'utf8'));
     for (const item of raw.items) {
       const { resumen, autores, ...rest } = item;
-      indexItems.push(rest);
+      // Fragmento corto del resumen para que la tarjeta pinte texto real
+      // desde el índice, sin esperar al shard mensual (crítico para LCP).
+      indexItems.push({ ...rest, snippet: truncate(resumen, SNIPPET_MAX_CHARS) });
     }
   }
   indexItems.sort((a, b) => (a.fecha < b.fecha ? 1 : -1));

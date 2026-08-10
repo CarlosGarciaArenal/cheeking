@@ -8,8 +8,13 @@ interface Props {
 
 const {
   title = "Cheeking — Ciencia, sin ruido",
-  description = "Agregador abierto de artículos científicos y noticias, sin ruido.",
+  description = "Agregador abierto de artículos científicos y noticias, con filtros por categoría y fecha. Gratuito, sin cuenta, sin rastreo.",
 } = Astro.props;
+
+// Astro.site incluye el `base` configurado, así que esto ya resuelve a la
+// URL absoluta correcta tanto en local como en GitHub Pages.
+const canonicalUrl = new URL(Astro.url.pathname, Astro.site).toString();
+const ogImageUrl = new URL(`${import.meta.env.BASE_URL}og-image.jpg`, Astro.site).toString();
 ---
 
 <html lang="es" data-theme="dark">
@@ -17,12 +22,29 @@ const {
     <meta charset="utf-8" />
     <link rel="icon" type="image/svg+xml" href={`${import.meta.env.BASE_URL}favicon.svg`} />
     <link rel="icon" href={`${import.meta.env.BASE_URL}favicon.ico`} />
+    <link rel="canonical" href={canonicalUrl} />
+    <link rel="alternate" type="application/rss+xml" title="Cheeking — RSS" href={`${import.meta.env.BASE_URL}rss.xml`} />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="generator" content={Astro.generator} />
     <meta name="description" content={description} />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Cheeking" />
+    <meta property="og:url" content={canonicalUrl} />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
-    <meta property="og:image" content={`${import.meta.env.BASE_URL}logo.svg`} />
+    <meta property="og:image" content={ogImageUrl} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Cheeking — Ciencia, sin ruido" />
+    <meta property="og:locale" content="es_ES" />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImageUrl} />
+    <meta name="twitter:image:alt" content="Cheeking — Ciencia, sin ruido" />
+
     <title>{title}</title>
     <script is:inline>
       // Bloqueante y antes de pintar: evita el flash del tema por defecto

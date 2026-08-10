@@ -22,15 +22,17 @@
   --brand-tint: #ccfbf1;
 
   /* Paleta categórica: 9 hues fijas, un dot + etiqueta de texto siempre
-     acompaña al color (nunca color solo) en tarjetas y chips. */
-  --cat-informatica: #2a78d6;
+     acompaña al color (nunca color solo) en tarjetas y chips. Ajustadas en
+     luminosidad para dar ≥4.5:1 de contraste sobre fondo claro (WCAG AA en
+     texto normal; el texto de categoría va en 12px, no cuenta como "grande"). */
+  --cat-informatica: #2771ca;
   --cat-matematicas: #4a3aa7;
-  --cat-fisica: #e34948;
-  --cat-biologia: #1a8f1a;
-  --cat-quimica: #eb6834;
-  --cat-astronomia: #1baf7a;
-  --cat-ciencia-datos: #c98500;
-  --cat-neurociencia: #d55181;
+  --cat-fisica: #dc2322;
+  --cat-biologia: #188218;
+  --cat-quimica: #c74614;
+  --cat-astronomia: #14815a;
+  --cat-ciencia-datos: #996500;
+  --cat-neurociencia: #ce326b;
   --cat-ciencias-tierra: #92603a;
 }
 
@@ -136,6 +138,28 @@ a {
   border-color: var(--brand);
 }
 
+.skeleton-block {
+  background: var(--bg-surface-2);
+  border-radius: 0.25rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton-block {
+    background: linear-gradient(90deg, var(--bg-surface-2) 25%, var(--border-strong) 37%, var(--bg-surface-2) 63%);
+    background-size: 400% 100%;
+    animation: skeleton-shimmer 1.4s ease infinite;
+  }
+}
+
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0 50%;
+  }
+}
+
 .btn-brand {
   background: var(--brand);
   color: var(--brand-contrast);
@@ -152,4 +176,15 @@ a {
 
 .animate-fade-in {
   animation: fade-in 0.15s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

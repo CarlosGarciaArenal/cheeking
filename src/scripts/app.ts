@@ -10,6 +10,8 @@ interface IndexEntry {
   id: string;
   tipo: "paper" | "noticia";
   titulo: string;
+  /** Máx. 140 caracteres, recortado del resumen. Disponible sin cargar el shard. */
+  snippet: string;
   categorias: string[];
   subcategorias: string[];
   fecha: string;
@@ -55,6 +57,10 @@ interface AppState {
 
 const BASE = import.meta.env.BASE_URL;
 const PAGE_SIZE = 24;
+// La primera página es más pequeña que las siguientes: menos trabajo de
+// layout antes del primer pintado real y menos probabilidad de necesitar
+// dos shards mensuales a la vez para completar los resúmenes visibles.
+const INITIAL_PAGE_SIZE = 12;
 
 const monthOf = (fecha: string) => fecha.slice(0, 7);
 
@@ -129,7 +135,10 @@ function parseStateFromUrl(): AppState {
     tipo: tipo === "paper" || tipo === "noticia" ? tipo : "todos",
     desde: p.get("desde") ?? "",
     hasta: p.get("hasta") ?? "",
-    orden: p.get("orden") === "fecha" ? "fecha" : "relevancia",
+    // Por defecto "fecha": la primera página cae casi siempre dentro de un
+    // solo shard mensual (crítico para el LCP bajo red lenta). El selector
+    // sigue permitiendo cambiar a Relevancia cuando se quiera.
+    orden: p.get("orden") === "relevancia" ? "relevancia" : "fecha",
   };
 }
 
@@ -141,7 +150,7 @@ function syncStateToUrl(state: AppState): void {
   if (state.tipo !== "todos") p.set("tipo", state.tipo);
   if (state.desde) p.set("desde", state.desde);
   if (state.hasta) p.set("hasta", state.hasta);
-  if (state.orden !== "relevancia") p.set("orden", state.orden);
+  if (state.orden !== "fecha") p.set("orden", state.orden);
   const qs = p.toString();
   history.replaceState(null, "", qs ? `?${qs}` : location.pathname);
 }
@@ -169,7 +178,11 @@ function matches(entry: IndexEntry, s: AppState, { ignoreSubs = false } = {}): b
     const titleMatch = entry.titulo.toLowerCase().includes(q);
     if (!titleMatch) {
       const full = getFullItem(entry);
-      if (!full || !full.resumen.toLowerCase().includes(q)) return false;
+      // El snippet es un prefijo del resumen completo: si coincide ahí, coincide
+      // también en el resumen. Sirve de aproximación mientras el shard no ha
+      // cargado, sin que la búsqueda "parpadee" al llegar el resumen completo.
+      const resumenMatch = full ? full.resumen.toLowerCase().includes(q) : entry.snippet.toLowerCase().includes(q);
+      if (!resumenMatch) return false;
     }
   }
 
@@ -216,7 +229,6 @@ const el = {
   resultsEmptyClear: $("#results-empty-clear"),
   grid: $("#results-grid"),
   sentinel: $("#scroll-sentinel"),
-  loading: $("#loading-indicator"),
   themeToggle: $("#theme-toggle"),
   themeIconDark: $("#theme-icon-dark"),
   themeIconLight: $("#theme-icon-light"),
@@ -258,9 +270,9 @@ function renderCard(entry: IndexEntry): HTMLElement {
         : ""
     }
     <h3 class="text-sm font-semibold leading-snug">${escapeHtml(entry.titulo)}</h3>
-    <p class="line-clamp-3 flex-1 text-xs text-[var(--text-secondary)]">${
-      full ? escapeHtml(full.resumen) : "Cargando resumen…"
-    }</p>
+    <p class="card-resumen line-clamp-3 min-h-[3.6em] flex-1 text-xs text-[var(--text-secondary)]" data-resumen>${escapeHtml(
+      full ? full.resumen : entry.snippet
+    )}</p>
     <div class="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
       <span>${escapeHtml(entry.fuente)}</span>
       <span>${formatDate(entry.fecha)}</span>
@@ -276,22 +288,62 @@ function renderCard(entry: IndexEntry): HTMLElement {
   return article;
 }
 
+// Rellena el resumen de una tarjeta ya pintada en cuanto su shard mensual
+// termina de cargar, sin volver a montar la tarjeta ni desplazar el layout
+// (el <p> ya reserva la altura de 3 líneas mientras está en skeleton).
+function fillCardResumen(entry: IndexEntry): void {
+  const full = getFullItem(entry);
+  if (!full) return;
+  const p = el.grid.querySelector<HTMLParagraphElement>(`[data-id="${entry.id}"] [data-resumen]`);
+  if (!p) return;
+  p.textContent = full.resumen;
+}
+
 async function renderNextPage(): Promise<void> {
   if (renderedCount >= filteredList.length) return;
   const myToken = renderToken;
-  const page = filteredList.slice(renderedCount, renderedCount + PAGE_SIZE);
-  const months = [...new Set(page.map((e) => monthOf(e.fecha)))];
+  const isFirstPage = renderedCount === 0;
+  const pageSize = isFirstPage ? INITIAL_PAGE_SIZE : PAGE_SIZE;
+  const page = filteredList.slice(renderedCount, renderedCount + pageSize);
+  renderedCount += page.length;
 
-  el.loading.classList.remove("hidden");
-  await Promise.all(months.map(loadShard));
-  el.loading.classList.add("hidden");
-
-  if (myToken !== renderToken) return; // los filtros cambiaron mientras cargábamos
-
+  // Pinta las tarjetas al instante con los datos ya disponibles del índice
+  // (título, categoría, fuente, fecha) y un skeleton en el resumen: no hace
+  // falta esperar a los shards mensuales para que el usuario vea contenido.
   const frag = document.createDocumentFragment();
   for (const entry of page) frag.appendChild(renderCard(entry));
   el.grid.appendChild(frag);
-  renderedCount += page.length;
+
+  const entriesByMonth = new Map<string, IndexEntry[]>();
+  for (const entry of page) {
+    const m = monthOf(entry.fecha);
+    let bucket = entriesByMonth.get(m);
+    if (!bucket) {
+      bucket = [];
+      entriesByMonth.set(m, bucket);
+    }
+    bucket.push(entry);
+  }
+  const monthEntries = [...entriesByMonth.entries()];
+
+  const fillMonth = async ([month, entries]: [string, IndexEntry[]]) => {
+    await loadShard(month);
+    if (myToken !== renderToken) return; // los filtros cambiaron mientras cargábamos; la rejilla ya se limpió
+    for (const entry of entries) fillCardResumen(entry);
+  };
+
+  if (isFirstPage && monthEntries.length > 1) {
+    // La primera página es la crítica para LCP bajo ancho de banda limitado:
+    // pedir los shards en paralelo reparte el throttling entre los dos y
+    // retrasa el primer texto real. En cambio, cargarlos en orden (el mes con
+    // más tarjetas primero) deja que ese texto se pinte en cuanto llega el
+    // suyo, sin esperar al otro. En páginas siguientes (scroll, ya
+    // interactivo) el paralelismo normal es mejor y no afecta a LCP.
+    monthEntries.sort((a, b) => b[1].length - a[1].length);
+    for (const me of monthEntries) await fillMonth(me);
+  } else {
+    await Promise.all(monthEntries.map(fillMonth));
+  }
 }
 
 function emptyStateMessage(s: AppState): string {
@@ -307,12 +359,11 @@ function emptyStateMessage(s: AppState): string {
 function renderAll(): void {
   renderToken++;
   el.grid.innerHTML = "";
+  el.grid.setAttribute("aria-busy", "false");
   renderedCount = 0;
   filteredList = computeFiltered(state);
 
-  el.resultsCount.textContent = filteredList.length
-    ? `${filteredList.length} resultado${filteredList.length === 1 ? "" : "s"}`
-    : "";
+  el.resultsCount.textContent = `${filteredList.length} resultado${filteredList.length === 1 ? "" : "s"}`;
 
   if (filteredList.length === 0) {
     el.grid.classList.add("hidden");
@@ -474,12 +525,12 @@ function clearFilters(): void {
   state.tipo = "todos";
   state.desde = "";
   state.hasta = "";
-  state.orden = "relevancia";
+  state.orden = "fecha";
 
   el.search.value = "";
   el.dateFrom.value = "";
   el.dateTo.value = "";
-  el.sortSelect.value = "relevancia";
+  el.sortSelect.value = "fecha";
   document.querySelectorAll<HTMLButtonElement>(".tipo-btn").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tipo === "todos")));
 
   updateCategoryChipsUI();
@@ -495,7 +546,10 @@ el.resultsEmptyClear.addEventListener("click", clearFilters);
 // Panel lateral
 // ---------------------------------------------------------------------------
 
+let lastFocusedCard: HTMLElement | null = null;
+
 async function openPanel(entry: IndexEntry): Promise<void> {
+  lastFocusedCard = document.activeElement as HTMLElement;
   await loadShard(monthOf(entry.fecha));
   const full = getFullItem(entry);
 
@@ -539,22 +593,112 @@ async function openPanel(entry: IndexEntry): Promise<void> {
   `;
 
   el.panel.classList.remove("translate-x-full");
+  el.panel.removeAttribute("inert");
   el.panel.setAttribute("aria-hidden", "false");
   el.panelOverlay.classList.remove("hidden");
   el.panelOverlay.setAttribute("aria-hidden", "false");
+  el.panelClose.focus();
 }
 
 function closePanel(): void {
+  if (el.panel.getAttribute("aria-hidden") === "true") return;
   el.panel.classList.add("translate-x-full");
+  el.panel.setAttribute("inert", "");
   el.panel.setAttribute("aria-hidden", "true");
   el.panelOverlay.classList.add("hidden");
   el.panelOverlay.setAttribute("aria-hidden", "true");
+  lastFocusedCard?.focus();
+  lastFocusedCard = null;
 }
+
+// Trampa de foco: mientras el panel está abierto, Tab/Shift+Tab no deben
+// escapar hacia el resto de la página.
+el.panel.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const focusables = Array.from(
+    el.panel.querySelectorAll<HTMLElement>('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])')
+  );
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+});
 
 el.panelClose.addEventListener("click", closePanel);
 el.panelOverlay.addEventListener("click", closePanel);
+
+// ---------------------------------------------------------------------------
+// Atajos globales de teclado
+// ---------------------------------------------------------------------------
+
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closePanel();
+  if (e.key === "Escape") {
+    closePanel();
+    return;
+  }
+  if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && el.panel.getAttribute("aria-hidden") === "true") {
+    const target = e.target as HTMLElement;
+    const tag = target.tagName;
+    const isEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+    if (!isEditable) {
+      e.preventDefault();
+      el.search.focus();
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Navegación por flechas dentro del grid de resultados
+// ---------------------------------------------------------------------------
+
+function gridColumnCount(): number {
+  const cols = getComputedStyle(el.grid).gridTemplateColumns.split(" ").filter(Boolean);
+  return cols.length || 1;
+}
+
+const GRID_ARROW_KEYS = new Set(["ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown", "Home", "End"]);
+
+el.grid.addEventListener("keydown", (e) => {
+  if (!GRID_ARROW_KEYS.has(e.key)) return;
+  const card = (e.target as HTMLElement).closest<HTMLElement>(".card");
+  if (!card) return;
+
+  const cards = Array.from(el.grid.querySelectorAll<HTMLElement>(".card"));
+  const idx = cards.indexOf(card);
+  if (idx === -1) return;
+
+  const cols = gridColumnCount();
+  let next = idx;
+  switch (e.key) {
+    case "ArrowRight":
+      next = Math.min(idx + 1, cards.length - 1);
+      break;
+    case "ArrowLeft":
+      next = Math.max(idx - 1, 0);
+      break;
+    case "ArrowDown":
+      next = Math.min(idx + cols, cards.length - 1);
+      break;
+    case "ArrowUp":
+      next = Math.max(idx - cols, 0);
+      break;
+    case "Home":
+      next = 0;
+      break;
+    case "End":
+      next = cards.length - 1;
+      break;
+  }
+  if (next !== idx) {
+    e.preventDefault();
+    cards[next]?.focus();
+  }
 });
 
 // ---------------------------------------------------------------------------

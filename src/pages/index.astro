@@ -29,10 +29,18 @@ import { CATEGORY_LABELS } from "../lib/labels";
             id="search-input"
             type="search"
             placeholder="Buscar por título o resumen…"
+            aria-label="Buscar por título o resumen. Atajo: pulsa /"
             class="w-full rounded-full border bg-[var(--bg-surface)] py-2 pl-9 pr-4 text-sm outline-none placeholder:text-[var(--text-muted)] focus-visible:border-[var(--brand)]"
             autocomplete="off"
           />
         </div>
+
+        <a
+          href={`${import.meta.env.BASE_URL}acerca/`}
+          class="shrink-0 text-sm font-medium text-[var(--text-secondary)] hover:text-[var(--brand)]"
+        >
+          Acerca de
+        </a>
 
         <button
           id="theme-toggle"
@@ -88,8 +96,8 @@ import { CATEGORY_LABELS } from "../lib/labels";
             <label class="flex items-center gap-1 text-xs text-[var(--text-secondary)]">
               Orden
               <select id="sort-select" class="rounded-md border bg-[var(--bg-surface)] px-2 py-1 text-xs">
+                <option value="fecha" selected>Más reciente</option>
                 <option value="relevancia">Relevancia</option>
-                <option value="fecha">Más reciente</option>
               </select>
             </label>
 
@@ -104,12 +112,12 @@ import { CATEGORY_LABELS } from "../lib/labels";
         </div>
 
         <!-- Chips de subcategoría (solo cuando informática está seleccionada) -->
-        <div id="subcat-row" class="mt-2 hidden flex-wrap gap-1.5 border-t pt-2"></div>
+        <div id="subcat-row" class="mt-2 hidden flex-wrap gap-1.5 border-t pt-2" role="group" aria-label="Filtrar por subcategoría"></div>
       </div>
     </header>
 
     <main class="mx-auto max-w-6xl px-4 py-6">
-      <p id="results-count" class="mb-4 text-sm text-[var(--text-muted)]"></p>
+      <p id="results-count" class="mb-4 text-sm text-[var(--text-muted)]" role="status" aria-live="polite"></p>
 
       <div id="results-empty" class="hidden flex-col items-center gap-2 rounded-xl border border-dashed py-16 text-center">
         <p class="text-base font-medium">Sin resultados con estos filtros</p>
@@ -119,14 +127,40 @@ import { CATEGORY_LABELS } from "../lib/labels";
         </button>
       </div>
 
-      <div id="results-grid" class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"></div>
+      <div
+        id="results-grid"
+        class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
+        aria-busy="true"
+      >
+        {
+          Array.from({ length: 9 }).map(() => (
+            <div class="flex flex-col gap-2 rounded-xl border p-4" aria-hidden="true">
+              <div class="skeleton-block h-3 w-20" />
+              <div class="skeleton-block h-4 w-4/5" />
+              <div class="skeleton-block h-3 w-full" />
+              <div class="skeleton-block h-3 w-full" />
+              <div class="skeleton-block h-3 w-2/3" />
+              <div class="mt-1 flex items-center justify-between">
+                <div class="skeleton-block h-2.5 w-16" />
+                <div class="skeleton-block h-2.5 w-14" />
+              </div>
+            </div>
+          ))
+        }
+      </div>
 
       <div id="scroll-sentinel" class="h-10"></div>
-      <p id="loading-indicator" class="hidden py-6 text-center text-sm text-[var(--text-muted)]">Cargando…</p>
     </main>
 
     <footer class="mx-auto max-w-6xl px-4 pb-10 pt-4 text-xs text-[var(--text-muted)]">
       <p>Cheeking agrega metadatos abiertos (título, resumen, autores, enlace) de arXiv, OpenAlex, bioRxiv, medRxiv, Europe PMC y RSS de ciencia. Nunca reproduce el texto completo de los artículos originales.</p>
+      <p class="mt-2">
+        <a href={`${import.meta.env.BASE_URL}acerca/`} class="hover:text-[var(--brand)]">Acerca de</a>
+        ·
+        <a href="https://github.com/CarlosGarciaArenal/cheeking" target="_blank" rel="noopener" class="hover:text-[var(--brand)]">Código en GitHub</a>
+        ·
+        <a href={`${import.meta.env.BASE_URL}rss.xml`} class="hover:text-[var(--brand)]">RSS</a>
+      </p>
     </footer>
   </div>
 
@@ -137,6 +171,9 @@ import { CATEGORY_LABELS } from "../lib/labels";
     class="fixed right-0 top-0 z-50 h-full w-full max-w-lg translate-x-full overflow-y-auto bg-[var(--bg-surface)] shadow-2xl transition-transform duration-200"
     aria-hidden="true"
     aria-label="Detalle del ítem"
+    role="dialog"
+    aria-modal="true"
+    inert
   >
     <div class="sticky top-0 flex items-center justify-between border-b bg-[var(--bg-surface)] px-5 py-3">
       <span class="text-sm font-medium text-[var(--text-muted)]">Detalle</span>

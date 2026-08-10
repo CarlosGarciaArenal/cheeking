@@ -20,6 +20,9 @@ export interface Item {
   titulo: string;
   /** Máx. 1200 caracteres. Solo resumen/abstract, nunca el texto completo. */
   resumen: string;
+  /** Máx. 140 caracteres, recortado de `resumen`. Vive también en el índice
+   *  ligero para que la tarjeta pinte texto real sin esperar al shard mensual. */
+  snippet: string;
   autores: string[];
   categorias: Categoria[];
   /** Genérico: por ahora solo `informatica` las define (ver CLAUDE.md). Puede estar vacío. */

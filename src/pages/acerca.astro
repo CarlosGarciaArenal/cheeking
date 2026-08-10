@@ -1,0 +1,138 @@
+---
+import Layout from "../layouts/Layout.astro";
+
+const FUENTES = [
+  {
+    nombre: "arXiv",
+    url: "https://arxiv.org/",
+    cubre: "Preprints de informática, matemáticas y física.",
+    licencia: "Metadatos (título, resumen, autores) de acceso abierto vía la API pública de arXiv.org.",
+  },
+  {
+    nombre: "OpenAlex",
+    url: "https://openalex.org/",
+    cubre: "Catálogo abierto de trabajos científicos de cualquier disciplina.",
+    licencia: "Catálogo de metadatos publicado bajo CC0. El estado de acceso abierto del artículo original se indica en cada ítem.",
+  },
+  {
+    nombre: "bioRxiv",
+    url: "https://www.biorxiv.org/",
+    cubre: "Preprints de biología.",
+    licencia: "Metadatos vía la API pública de bioRxiv (Cold Spring Harbor Laboratory). La licencia del preprint (normalmente CC-BY o similar) se muestra en cada ítem.",
+  },
+  {
+    nombre: "medRxiv",
+    url: "https://www.medrxiv.org/",
+    cubre: "Preprints de ciencias de la salud.",
+    licencia: "Metadatos vía la API pública de medRxiv (Cold Spring Harbor Laboratory). La licencia del preprint se muestra en cada ítem.",
+  },
+  {
+    nombre: "Europe PMC",
+    url: "https://europepmc.org/",
+    cubre: "Literatura biomédica y ciencias de la vida.",
+    licencia: "Metadatos vía la API REST de Europe PMC (EMBL-EBI). El acceso abierto del artículo original se indica en cada ítem cuando aplica.",
+  },
+  {
+    nombre: "RSS de noticias",
+    url: "https://www.quantamagazine.org/",
+    cubre: "Quanta Magazine, Phys.org, ScienceDaily y Nature News.",
+    licencia: "Solo título, resumen breve y enlace al original de cada feed RSS público. El contenido completo pertenece a cada medio.",
+  },
+];
+---
+
+<Layout
+  title="Acerca de — Cheeking"
+  description="Qué es Cheeking, cómo funciona, de dónde vienen sus datos y con qué frecuencia se actualiza."
+>
+  <div class="min-h-screen bg-[var(--bg-page)] text-[var(--text-primary)]">
+    <header class="border-b bg-[var(--bg-page)]/90 backdrop-blur">
+      <div class="mx-auto flex max-w-3xl items-center gap-3 px-4 py-3">
+        <a href={import.meta.env.BASE_URL} class="flex items-center gap-2">
+          <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" width="32" height="32" />
+          <span class="text-base font-semibold tracking-tight">Cheeking</span>
+        </a>
+        <a href={import.meta.env.BASE_URL} class="ml-auto text-sm font-medium text-[var(--text-secondary)] hover:text-[var(--brand)]">
+          ← Volver a los resultados
+        </a>
+      </div>
+    </header>
+
+    <main class="mx-auto max-w-3xl px-4 py-10">
+      <h1 class="text-2xl font-semibold tracking-tight">Acerca de Cheeking</h1>
+      <p class="mt-2 text-[var(--text-secondary)]">Ciencia, sin ruido.</p>
+
+      <section class="mt-8 space-y-3 leading-relaxed text-[var(--text-secondary)]">
+        <h2 class="text-lg font-semibold text-[var(--text-primary)]">Qué es</h2>
+        <p>
+          Cheeking es un agregador abierto de artículos científicos y noticias de ciencia.
+          No escribe ni edita nada: recopila metadatos públicos (título, resumen, autores y
+          enlace al original) de varias fuentes abiertas, los clasifica por categoría y te deja
+          filtrarlos por categoría, tipo, fecha y búsqueda de texto.
+        </p>
+        <p>
+          No hay cuentas, no hay rastreo, no hay anuncios y no hay servidor: es una web estática
+          que se sirve directamente desde GitHub Pages. El botón "Leer completo" de cada ítem
+          abre un panel con el resumen y un enlace a la fuente original — Cheeking nunca copia el
+          texto completo de ningún artículo.
+        </p>
+      </section>
+
+      <section class="mt-8 space-y-3 leading-relaxed text-[var(--text-secondary)]">
+        <h2 class="text-lg font-semibold text-[var(--text-primary)]">Cómo funciona</h2>
+        <p>
+          Un proceso automático consulta cada fuente, normaliza los resultados, les asigna una
+          categoría (y, en informática, una subcategoría) y descarta duplicados por DOI o título.
+          Los datos se guardan como JSON versionado en el propio repositorio: un índice ligero con
+          lo mínimo para pintar la lista, y un archivo mensual por cada mes con el resumen completo
+          de cada ítem, que se carga bajo demanda al hacer scroll o al abrir el detalle.
+        </p>
+      </section>
+
+      <section class="mt-8 space-y-4">
+        <h2 class="text-lg font-semibold text-[var(--text-primary)]">Fuentes</h2>
+        <div class="grid gap-3 sm:grid-cols-2">
+          {
+            FUENTES.map((f) => (
+              <div class="rounded-xl border p-4">
+                <a href={f.url} target="_blank" rel="noopener" class="text-sm font-semibold">
+                  {f.nombre}
+                </a>
+                <p class="mt-1 text-xs text-[var(--text-muted)]">{f.cubre}</p>
+                <p class="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">{f.licencia}</p>
+              </div>
+            ))
+          }
+        </div>
+      </section>
+
+      <section class="mt-8 space-y-3 leading-relaxed text-[var(--text-secondary)]">
+        <h2 class="text-lg font-semibold text-[var(--text-primary)]">Frecuencia de actualización</h2>
+        <p>
+          La ingesta se ejecuta una vez al mes de forma automática. Si una fuente falla ese mes,
+          se registra el error y se continúa con las demás — nunca se publica un mes vacío o roto.
+        </p>
+        <p>
+          Los RSS de noticias solo reflejan las publicaciones más recientes de cada medio en el
+          momento de la ingesta: no tienen histórico anterior al despliegue de Cheeking. Por eso,
+          si filtras noticias por un rango de fechas antiguo, no encontrarás resultados.
+        </p>
+      </section>
+
+      <section class="mt-8 space-y-3 leading-relaxed text-[var(--text-secondary)]">
+        <h2 class="text-lg font-semibold text-[var(--text-primary)]">Código</h2>
+        <p>
+          Cheeking es de código abierto:
+          {" "}
+          <a href="https://github.com/CarlosGarciaArenal/cheeking" target="_blank" rel="noopener">
+            github.com/CarlosGarciaArenal/cheeking
+          </a>.
+        </p>
+      </section>
+    </main>
+
+    <footer class="mx-auto max-w-3xl px-4 pb-10 pt-4 text-xs text-[var(--text-muted)]">
+      <p>Cheeking agrega metadatos abiertos (título, resumen, autores, enlace) de arXiv, OpenAlex, bioRxiv, medRxiv, Europe PMC y RSS de ciencia. Nunca reproduce el texto completo de los artículos originales.</p>
+    </footer>
+  </div>
+</Layout>
